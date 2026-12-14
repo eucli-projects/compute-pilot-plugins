@@ -23,6 +23,33 @@ func TestOptionsRejectsInvalidStaggeredWatchdog(t *testing.T) {
 	}
 }
 
+func TestDefaultLocalPortAvoidsCommonLocalComfyUIPorts(t *testing.T) {
+	opts, err := ParseOptions(nil)
+	if err != nil {
+		t.Fatalf("ParseOptions(nil) failed: %v", err)
+	}
+	if opts.DefaultLocalPort != 18188 {
+		t.Fatalf("expected default_local_port=18188 (away from local 8188/9188), got %d", opts.DefaultLocalPort)
+	}
+	if opts.RemotePort != 8188 {
+		t.Fatalf("expected remote_port=8188 inside Colab VM, got %d", opts.RemotePort)
+	}
+	cli := colab.NewClient(colab.ClientConfig{
+		ColabBin:    "colab",
+		SSHBin:      "ssh",
+		SSHHost:     "colab-default-8188",
+		SessionName: opts.SessionName,
+	})
+	spec := cli.BuildTunnelSpec("comfy", "http://127.0.0.1:18188", opts.RemotePort)
+	joined := ""
+	for _, a := range spec.Args {
+		joined += " " + a
+	}
+	if !bytes.Contains([]byte(joined), []byte("127.0.0.1:18188:127.0.0.1:8188")) {
+		t.Fatalf("expected SSH tunnel forward 127.0.0.1:18188 -> remote 127.0.0.1:8188, got:%s", joined)
+	}
+}
+
 func TestScenarioAssemblyOverviewIncludesFullHardwareCatalogAndModelCRUD(t *testing.T) {
 	tmp := t.TempDir()
 	p, err := Factory("comfyui-colab", map[string]any{

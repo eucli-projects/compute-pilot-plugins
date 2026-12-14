@@ -78,7 +78,7 @@ func ParseOptions(raw map[string]any) (Options, error) {
 		DefaultHardware:    "L4",
 		DefaultProfile:     "image",
 		RemotePort:         8188,
-		DefaultLocalPort:   8188,
+		DefaultLocalPort:   18188,
 		KeepVersions:       protocol.DefaultKeepVersions,
 		LocalIdleSeconds:   540,
 		RemoteIdleSeconds:  780,
@@ -119,7 +119,7 @@ func ParseOptions(raw map[string]any) (Options, error) {
 		opts.RemotePort = 8188
 	}
 	if opts.DefaultLocalPort <= 0 {
-		opts.DefaultLocalPort = 8188
+		opts.DefaultLocalPort = 18188
 	}
 	if opts.KeepVersions <= 0 {
 		opts.KeepVersions = protocol.DefaultKeepVersions

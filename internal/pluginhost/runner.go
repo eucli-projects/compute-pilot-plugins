@@ -354,7 +354,7 @@ func NewHTTPHandler(p plugin.ScenarioPlugin, hub *emitterHub, token string, onSh
 
 func allocateLoopbackPort(preferred int) (int, error) {
 	if preferred <= 0 {
-		preferred = 8188
+		preferred = 18188
 	}
 	for port := preferred; port < preferred+200; port++ {
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
