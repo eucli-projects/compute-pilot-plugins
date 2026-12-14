@@ -1,0 +1,1306 @@
+package comfyuicolab
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log"
+	"math"
+	"net/http"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"compute-pilot-plugins/internal/plugin"
+	"compute-pilot-plugins/internal/protocol"
+	"compute-pilot-plugins/internal/rescue"
+	"compute-pilot-plugins/internal/watchdog"
+	"compute-pilot-plugins/modules/colab"
+	"compute-pilot-plugins/modules/comfyui"
+	"compute-pilot-plugins/plugins/comfyui-colab/assets"
+)
+
+type runningInstance struct {
+	mu             sync.Mutex
+	id             string
+	sessionName    string
+	state          string
+	profile        string
+	version        string
+	hardware       string
+	highMem        bool
+	selectedModels []string
+	localURL       string
+	localPort      int
+	startedAt      time.Time
+	lastActivityAt time.Time
+	activeJobs     int
+	lastError      string
+	startBalance   *float64
+	hourlyRate     float64
+	tunnelCancel   context.CancelFunc
+	tunnelAlive    bool
+	startWaitCh    chan struct{}
+	startErr       error
+	syncMu         sync.Mutex
+	syncedKeys     map[string]struct{}
+}
+
+// Plugin is the thin vertical scenario assembly composing modules/colab + modules/comfyui.
+type Plugin struct {
+	id         string
+	opts       Options
+	host       plugin.HostContext
+	colabCli   *colab.Client
+	ledger     *colab.LedgerStore
+	driveCache *colab.DriveCacheStore
+	models     *comfyui.ModelCatalogStore
+	creds      *comfyui.CredentialsStore
+
+	mu        sync.Mutex
+	instances map[string]*runningInstance
+	nextSeq   int
+	supCancel context.CancelFunc
+}
+
+func Factory(id string, raw map[string]any) (plugin.ScenarioPlugin, error) {
+	opts, err := ParseOptions(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &Plugin{
+		id:   id,
+		opts: opts,
+		colabCli: colab.NewClient(colab.ClientConfig{
+			ColabBin:        opts.ColabBin,
+			ColabConfigPath: opts.ColabConfigPath,
+			SSHBin:          opts.SSHBin,
+			SSHHost:         opts.SSHHost,
+			SSHIdentityPub:  opts.SSHIdentityPub,
+			SSHIdentityKey:  opts.SSHIdentityKey,
+			SessionName:     opts.SessionName,
+		}),
+		ledger:     colab.NewLedgerStore(),
+		driveCache: colab.NewDriveCacheStore(),
+		models:     comfyui.NewModelCatalogStore(),
+		creds:      comfyui.NewCredentialsStore(),
+		instances:  make(map[string]*runningInstance),
+	}, nil
+}
+
+func (p *Plugin) Manifest() plugin.PluginManifest {
+	return plugin.PluginManifest{
+		Name:        "ComfyUI × Colab",
+		Type:        PluginType,
+		Version:     protocol.ServerVersion,
+		Description: "一站式 Google Colab 算力部署 ComfyUI 场景插件（全档位 GPU/TPU/CPU 参数可选、余额账本、Drive 整合包、多模型勾选、多实例并发与断网加密抢救）",
+		Tags:        []string{"Colab GPU/TPU", "ComfyUI", "Drive 整合包", "加密抢救", "多实例"},
+		Actions:     []string{"generate", "run-workflow", "usage", "rescue", "drive-scan", "build-assets"},
+	}
+}
+
+func (p *Plugin) Init(_ context.Context, host plugin.HostContext) error {
+	p.host = host
+	if err := p.ledger.SetDir(host.DataDir); err != nil {
+		return err
+	}
+	if err := p.driveCache.SetDir(host.DataDir); err != nil {
+		return err
+	}
+	if err := p.models.Init(host.DataDir, p.opts.Profiles); err != nil {
+		return err
+	}
+	if err := p.creds.SetDir(host.DataDir); err != nil {
+		return err
+	}
+	supCtx, cancel := context.WithCancel(context.Background())
+	p.supCancel = cancel
+	go p.runSupervision(supCtx)
+	return nil
+}
+
+func (p *Plugin) Shutdown(ctx context.Context) error {
+	if p.supCancel != nil {
+		p.supCancel()
+	}
+	return p.Stop(ctx, "all", "server_shutdown")
+}
+
+func (p *Plugin) UIAssets() (fs.FS, string) {
+	return assets.UIFS(), "index.html"
+}
+
+func (p *Plugin) emitLog(instID, prefix, line string) {
+	msg := line
+	if instID != "" {
+		msg = fmt.Sprintf("[%s] %s %s", instID, prefix, line)
+	} else if prefix != "" {
+		msg = fmt.Sprintf("%s %s", prefix, line)
+	}
+	log.Printf("[comfyui-colab] %s", msg)
+	if p.host.Events != nil {
+		p.host.Events.EmitLog(p.id, msg)
+	}
+}
+
+func (p *Plugin) notifyChanged() {
+	if p.host.Events != nil {
+		p.host.Events.NotifyInstancesChanged()
+	}
+}
+
+func (p *Plugin) sortedInstancesLocked() []*runningInstance {
+	list := make([]*runningInstance, 0, len(p.instances))
+	for _, inst := range p.instances {
+		list = append(list, inst)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].id < list[j].id })
+	return list
+}
+
+func (p *Plugin) toInstanceSummary(inst *runningInstance) protocol.InstanceSummary {
+	inst.mu.Lock()
+	id := inst.id
+	st := inst.state
+	prof := inst.profile
+	ver := inst.version
+	hw := inst.hardware
+	highMem := inst.highMem
+	localURL := inst.localURL
+	startedAt := inst.startedAt
+	lastAct := inst.lastActivityAt
+	activeJobs := inst.activeJobs
+	hourlyRate := inst.hourlyRate
+	lastErr := inst.lastError
+	inst.mu.Unlock()
+
+	var uptimeSec, idleSec int64
+	var estCost float64
+	if !startedAt.IsZero() && (st == protocol.StateReady || st == protocol.StateStopping) {
+		uptimeSec = int64(time.Since(startedAt).Seconds())
+		if hourlyRate > 0 {
+			estCost = math.Round((hourlyRate*(float64(uptimeSec)/3600.0))*1000) / 1000
+		}
+	}
+	if !lastAct.IsZero() && st == protocol.StateReady {
+		idleSec = int64(time.Since(lastAct).Seconds())
+	}
+	idleRem := int64(p.opts.LocalIdleSeconds) - idleSec
+	if idleRem < 0 {
+		idleRem = 0
+	}
+
+	tags := []string{}
+	if hw != "" {
+		tags = append(tags, hw)
+	}
+	if highMem {
+		tags = append(tags, "高内存")
+	}
+	if prof != "" {
+		tags = append(tags, prof)
+	}
+	if ver != "" {
+		tags = append(tags, ver)
+	}
+
+	costVal := "计费中"
+	if estCost > 0 {
+		costVal = fmt.Sprintf("%.2f CU", estCost)
+	} else if strings.EqualFold(hw, "CPU") {
+		costVal = "0.00 CU"
+	}
+
+	return protocol.InstanceSummary{
+		ID:        id,
+		PluginID:  p.id,
+		Title:     fmt.Sprintf("ComfyUI (%s · %s)", hw, prof),
+		State:     st,
+		AccessURL: localURL,
+		StartedAt: startedAt,
+		Tags:      tags,
+		Metrics: []protocol.MetricItem{
+			{Label: "已运行", Value: formatDurationShort(uptimeSec)},
+			{Label: "空闲倒计时", Value: formatDurationShort(idleRem)},
+			{Label: "预计消耗", Value: costVal},
+			{Label: "当前任务", Value: fmt.Sprintf("%d 个", activeJobs)},
+		},
+		LastError: lastErr,
+	}
+}
+
+type richInstanceView struct {
+	ID                 string   `json:"id"`
+	SessionName        string   `json:"session_name"`
+	State              string   `json:"state"`
+	Profile            string   `json:"profile"`
+	Version            string   `json:"version,omitempty"`
+	Hardware           string   `json:"hardware"`
+	HighMem            bool     `json:"high_mem,omitempty"`
+	SelectedModels     []string `json:"selected_models,omitempty"`
+	LocalURL           string   `json:"local_url"`
+	LocalPort          int      `json:"local_port"`
+	TunnelAlive        bool     `json:"tunnel_alive"`
+	StartedAt          string   `json:"started_at,omitempty"`
+	UptimeSeconds      int64    `json:"uptime_seconds"`
+	IdleSeconds        int64    `json:"idle_seconds"`
+	LocalIdleLimitSec  int      `json:"local_idle_limit_seconds"`
+	RemoteIdleLimitSec int      `json:"remote_idle_limit_seconds"`
+	ActiveJobs         int      `json:"active_jobs"`
+	HourlyRate         float64  `json:"hourly_rate"`
+	EstimatedCost      float64  `json:"estimated_cost"`
+	LastError          string   `json:"last_error,omitempty"`
+}
+
+func (p *Plugin) richInstances() []richInstanceView {
+	p.mu.Lock()
+	list := p.sortedInstancesLocked()
+	p.mu.Unlock()
+
+	out := make([]richInstanceView, 0, len(list))
+	for _, inst := range list {
+		inst.mu.Lock()
+		var uptimeSec, idleSec int64
+		var estCost float64
+		if !inst.startedAt.IsZero() && (inst.state == protocol.StateReady || inst.state == protocol.StateStopping) {
+			uptimeSec = int64(time.Since(inst.startedAt).Seconds())
+			if inst.hourlyRate > 0 {
+				estCost = math.Round((inst.hourlyRate*(float64(uptimeSec)/3600.0))*1000) / 1000
+			}
+		}
+		if !inst.lastActivityAt.IsZero() && inst.state == protocol.StateReady {
+			idleSec = int64(time.Since(inst.lastActivityAt).Seconds())
+		}
+		startedStr := ""
+		if !inst.startedAt.IsZero() {
+			startedStr = inst.startedAt.UTC().Format(time.RFC3339)
+		}
+		out = append(out, richInstanceView{
+			ID:                 inst.id,
+			SessionName:        inst.sessionName,
+			State:              inst.state,
+			Profile:            inst.profile,
+			Version:            inst.version,
+			Hardware:           inst.hardware,
+			HighMem:            inst.highMem,
+			SelectedModels:     append([]string(nil), inst.selectedModels...),
+			LocalURL:           inst.localURL,
+			LocalPort:          inst.localPort,
+			TunnelAlive:        inst.tunnelAlive,
+			StartedAt:          startedStr,
+			UptimeSeconds:      uptimeSec,
+			IdleSeconds:        idleSec,
+			LocalIdleLimitSec:  p.opts.LocalIdleSeconds,
+			RemoteIdleLimitSec: p.opts.RemoteIdleSeconds,
+			ActiveJobs:         inst.activeJobs,
+			HourlyRate:         inst.hourlyRate,
+			EstimatedCost:      estCost,
+			LastError:          inst.lastError,
+		})
+		inst.mu.Unlock()
+	}
+	return out
+}
+
+func (p *Plugin) Instances() []protocol.InstanceSummary {
+	p.mu.Lock()
+	list := p.sortedInstancesLocked()
+	p.mu.Unlock()
+	out := make([]protocol.InstanceSummary, 0, len(list))
+	for _, inst := range list {
+		out = append(out, p.toInstanceSummary(inst))
+	}
+	return out
+}
+
+func (p *Plugin) resolveProfile(name string) (string, comfyui.ProfileOptions, error) {
+	target := strings.TrimSpace(name)
+	if target == "" {
+		target = p.opts.DefaultProfile
+	}
+	prof, ok := p.opts.Profiles[target]
+	if !ok {
+		return "", comfyui.ProfileOptions{}, fmt.Errorf("unknown profile %q", target)
+	}
+	return target, prof, nil
+}
+
+func (p *Plugin) refreshUsage(ctx context.Context) (colab.UsageInfo, error) {
+	info, err := p.colabCli.Usage(ctx)
+	if err != nil {
+		return info, err
+	}
+	p.ledger.SaveUsage(info)
+	return info, nil
+}
+
+func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol.InstanceSummary, error) {
+	var params StartParams
+	if len(req.Params) > 0 {
+		_ = json.Unmarshal(req.Params, &params)
+	}
+	profName, profCfg, err := p.resolveProfile(params.Profile)
+	if err != nil {
+		return protocol.InstanceSummary{}, err
+	}
+	hw := strings.TrimSpace(params.Hardware)
+	if hw == "" {
+		hw = p.opts.DefaultHardware
+	}
+	spec, ok := colab.LookupHardware(hw)
+	if !ok {
+		return protocol.InstanceSummary{}, fmt.Errorf("unsupported Colab accelerator %q", hw)
+	}
+	hw = spec.ID
+	highMem := params.HighMem && spec.SupportsHighMem
+
+	p.mu.Lock()
+	instID := strings.TrimSpace(req.InstanceID)
+	if instID == "" {
+		for _, existing := range p.sortedInstancesLocked() {
+			existing.mu.Lock()
+			same := (existing.state == protocol.StateReady || existing.state == protocol.StateStarting) &&
+				existing.profile == profName && strings.EqualFold(existing.hardware, hw) && existing.highMem == highMem
+			existing.mu.Unlock()
+			if same {
+				instID = existing.id
+				break
+			}
+		}
+		if instID == "" {
+			if len(p.instances) == 0 {
+				instID = "primary"
+			} else {
+				p.nextSeq++
+				instID = fmt.Sprintf("inst-%d", p.nextSeq+1)
+			}
+		}
+	}
+
+	inst, exists := p.instances[instID]
+	if exists {
+		inst.mu.Lock()
+		if inst.state == protocol.StateReady {
+			inst.lastActivityAt = time.Now()
+			localURL := inst.localURL
+			inst.mu.Unlock()
+			p.mu.Unlock()
+			if comfyui.NewClient(localURL).Healthy(ctx) {
+				return p.toInstanceSummary(inst), nil
+			}
+			_ = p.Stop(ctx, instID, "unhealthy_before_reuse")
+			return p.Start(ctx, req)
+		}
+		if inst.state == protocol.StateStarting && inst.startWaitCh != nil {
+			ch := inst.startWaitCh
+			inst.mu.Unlock()
+			p.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return protocol.InstanceSummary{}, ctx.Err()
+			case <-ch:
+				inst.mu.Lock()
+				sErr := inst.startErr
+				inst.mu.Unlock()
+				if sErr != nil {
+					return protocol.InstanceSummary{}, sErr
+				}
+				return p.toInstanceSummary(inst), nil
+			}
+		}
+		inst.mu.Unlock()
+	}
+
+	preferredPort := params.LocalPort
+	if preferredPort <= 0 {
+		preferredPort = p.opts.DefaultLocalPort
+	}
+	port := preferredPort
+	if p.host.AllocatePort != nil {
+		allocated, aErr := p.host.AllocatePort(preferredPort)
+		if aErr != nil {
+			p.mu.Unlock()
+			return protocol.InstanceSummary{}, aErr
+		}
+		port = allocated
+	}
+	localURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+
+	sessionName := p.opts.SessionName
+	if instID != "primary" {
+		sessionName = sanitizeSessionName(p.opts.SessionName + "-" + instID)
+	}
+
+	waitCh := make(chan struct{})
+	inst = &runningInstance{
+		id:             instID,
+		sessionName:    sessionName,
+		state:          protocol.StateStarting,
+		profile:        profName,
+		version:        strings.TrimSpace(params.Version),
+		hardware:       hw,
+		highMem:        highMem,
+		selectedModels: append([]string(nil), params.SelectedModels...),
+		localURL:       localURL,
+		localPort:      port,
+		startWaitCh:    waitCh,
+		syncedKeys:     make(map[string]struct{}),
+	}
+	p.instances[instID] = inst
+	p.mu.Unlock()
+
+	p.notifyChanged()
+
+	actualSess, startBal, rate, bootErr := p.bootInstance(ctx, inst, profName, profCfg, params)
+
+	inst.mu.Lock()
+	inst.startErr = bootErr
+	if bootErr != nil {
+		inst.state = protocol.StateStopped
+		inst.lastError = bootErr.Error()
+	} else {
+		now := time.Now()
+		inst.state = protocol.StateReady
+		inst.sessionName = actualSess
+		inst.startedAt = now
+		inst.lastActivityAt = now
+		inst.startBalance = startBal
+		inst.hourlyRate = rate
+		inst.lastError = ""
+	}
+	close(waitCh)
+	inst.startWaitCh = nil
+	inst.mu.Unlock()
+
+	if bootErr != nil {
+		p.mu.Lock()
+		delete(p.instances, instID)
+		p.mu.Unlock()
+		p.ledger.RecordFailed(instID, actualSess, profName, hw, bootErr.Error())
+		p.notifyChanged()
+		return protocol.InstanceSummary{}, bootErr
+	}
+
+	p.ledger.RecordStarted(colab.LedgerRecord{
+		InstanceID:     instID,
+		SessionName:    actualSess,
+		Profile:        profName,
+		Hardware:       hw,
+		HighMem:        highMem,
+		LocalURL:       localURL,
+		SelectedModels: append([]string(nil), params.SelectedModels...),
+		StartedAt:      inst.startedAt.UTC().Format(time.RFC3339),
+		StartBalance:   startBal,
+		HourlyRate:     ptrIfPos(rate),
+	})
+	p.notifyChanged()
+	return p.toInstanceSummary(inst), nil
+}
+
+func (p *Plugin) bootInstance(
+	ctx context.Context,
+	inst *runningInstance,
+	profName string,
+	profCfg comfyui.ProfileOptions,
+	params StartParams,
+) (string, *float64, float64, error) {
+	bootCtx, cancel := context.WithTimeout(ctx, protocol.BootstrapTimeout)
+	defer cancel()
+
+	var startBal *float64
+	uCtx, uCancel := context.WithTimeout(bootCtx, 6*time.Second)
+	if info, uErr := p.refreshUsage(uCtx); uErr == nil && info.HasBalance {
+		val := info.Balance
+		startBal = &val
+	}
+	uCancel()
+
+	p.emitLog(inst.id, "[colab]", fmt.Sprintf("provisioning %s (high_mem=%v, profile=%s) at %s", inst.hardware, inst.highMem, profName, inst.localURL))
+	session, hwSpec, err := p.colabCli.Provision(bootCtx, inst.sessionName, inst.hardware, inst.highMem, func(prefix, line string) {
+		p.emitLog(inst.id, prefix, line)
+	})
+	if err != nil {
+		return "", startBal, 0, err
+	}
+
+	cleanupOnFail := true
+	defer func() {
+		if cleanupOnFail {
+			p.stopTunnel(inst)
+			sCtx, sCancel := context.WithTimeout(context.Background(), protocol.ShortControlTimeout)
+			defer sCancel()
+			_ = p.colabCli.Stop(sCtx, session)
+		}
+	}()
+
+	var driveOAuth *rescue.DriveOAuth
+	if strings.TrimSpace(p.opts.RcloneConfig) != "" && strings.TrimSpace(p.opts.DriveRemote) != "" {
+		driveOAuth, err = rescue.ExtractDriveOAuth(p.opts.RcloneConfig, p.opts.DriveRemote)
+		if err != nil {
+			return session, startBal, 0, fmt.Errorf("extract drive oauth failed: %w", err)
+		}
+	}
+	var rescueInfo *rescue.CryptInfo
+	if strings.TrimSpace(p.opts.RcloneConfig) != "" && strings.TrimSpace(p.opts.RescueRemote) != "" {
+		rescueInfo, err = rescue.ExtractRescueCrypt(p.opts.RcloneConfig, p.opts.RescueRemote)
+		if err != nil {
+			return session, startBal, 0, fmt.Errorf("extract rescue crypt failed: %w", err)
+		}
+	}
+
+	models, activeCkpt := p.models.ResolveSelectedModels(profCfg, params.SelectedModels)
+	bootCfg := map[string]any{
+		"drive_root":           p.opts.DriveRoot,
+		"profile":              profName,
+		"version":              strings.TrimSpace(params.Version),
+		"direct_models":        models,
+		"skip_models":          params.SkipAssets,
+		"remote_idle_seconds":  p.opts.RemoteIdleSeconds,
+		"remote_grace_seconds": p.opts.RemoteGraceSeconds,
+		"hard_max_seconds":     p.opts.HardMaxSeconds,
+		"watchdog_code":        p.colabCli.WatchdogScript(),
+	}
+	if uiWFs := comfyui.LoadUIWorkflowsFromDir(p.host.WorkflowsDir, activeCkpt); len(uiWFs) > 0 {
+		bootCfg["ui_workflows"] = uiWFs
+	}
+	if driveOAuth != nil {
+		bootCfg["drive_oauth"] = driveOAuth
+	}
+	if rescueInfo != nil {
+		bootCfg["rescue_drive_dir"] = rescueInfo.RemotePath
+		bootCfg["rescue_key_b64"] = rescueInfo.KeyB64
+	}
+	rawCfg, err := json.MarshalIndent(bootCfg, "", "  ")
+	if err != nil {
+		return session, startBal, 0, err
+	}
+
+	if err := p.colabCli.Upload(bootCtx, session, []colab.UploadItem{
+		{RemotePath: "/tmp/gateway_boot.json", Content: string(rawCfg)},
+	}); err != nil {
+		return session, startBal, 0, err
+	}
+
+	envMap := map[string]string{}
+	if hf, hfSrc := p.creds.ResolveHFToken(); hf != "" {
+		envMap["HF_TOKEN"] = hf
+		p.emitLog(inst.id, "[boot]", fmt.Sprintf("HuggingFace token ready (source=%s)", hfSrc))
+	}
+	if _, err := p.colabCli.Exec(bootCtx, session, comfyui.BootstrapScript(), 600, envMap, "[bootstrap]", func(prefix, line string) {
+		p.emitLog(inst.id, prefix, line)
+	}); err != nil {
+		return session, startBal, 0, err
+	}
+
+	spec := p.colabCli.BuildTunnelSpec(session, inst.localURL, p.opts.RemotePort)
+	p.startTunnel(inst, spec)
+
+	client := comfyui.NewClient(spec.LocalURL)
+	deadline := time.Now().Add(protocol.TunnelReadyTimeout)
+	for time.Now().Before(deadline) {
+		if client.Healthy(bootCtx) {
+			cleanupOnFail = false
+			rate := hwSpec.EstCUPerHour
+			rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if info, uErr := p.refreshUsage(rCtx); uErr == nil && info.HasRate && info.HourlyRate > 0 {
+				rate = info.HourlyRate
+			}
+			rCancel()
+			p.emitLog(inst.id, "[ready]", fmt.Sprintf("ComfyUI ready at %s (%s · %s)", spec.LocalURL, hwSpec.DisplayName, hwSpec.VRAM))
+			return session, startBal, rate, nil
+		}
+		select {
+		case <-bootCtx.Done():
+			return session, startBal, 0, bootCtx.Err()
+		case <-time.After(1 * time.Second):
+		}
+	}
+	return session, startBal, 0, fmt.Errorf("ComfyUI started remotely but %s did not become healthy in time", spec.LocalURL)
+}
+
+func (p *Plugin) Stop(ctx context.Context, instanceID, reason string) error {
+	p.mu.Lock()
+	var targets []*runningInstance
+	id := strings.TrimSpace(instanceID)
+	if id == "" || strings.EqualFold(id, "all") {
+		targets = p.sortedInstancesLocked()
+	} else if inst, ok := p.instances[id]; ok {
+		targets = []*runningInstance{inst}
+	}
+	p.mu.Unlock()
+
+	if len(targets) == 0 {
+		return nil
+	}
+	var firstErr error
+	for _, inst := range targets {
+		if err := p.stopOneInstance(ctx, inst, reason); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (p *Plugin) stopOneInstance(ctx context.Context, inst *runningInstance, reason string) error {
+	inst.mu.Lock()
+	if inst.state == protocol.StateStopped {
+		inst.mu.Unlock()
+		return nil
+	}
+	inst.state = protocol.StateStopping
+	sessionName := inst.sessionName
+	startedAt := inst.startedAt
+	startBal := inst.startBalance
+	rate := inst.hourlyRate
+	inst.mu.Unlock()
+
+	p.emitLog(inst.id, "[stop]", fmt.Sprintf("stopping instance (reason=%s)", reason))
+
+	sCtx, sCancel := context.WithTimeout(context.Background(), protocol.PreStopSyncTimeout)
+	if n := p.syncOneOutputs(sCtx, inst); n > 0 {
+		p.emitLog(inst.id, "[sync]", fmt.Sprintf("final pre-stop sweep saved %d file(s)", n))
+	}
+	sCancel()
+
+	p.stopTunnel(inst)
+
+	stopCtx, cancel := context.WithTimeout(ctx, protocol.ShortControlTimeout)
+	stopErr := p.colabCli.Stop(stopCtx, sessionName)
+	cancel()
+
+	var endBal *float64
+	var actualCost *float64
+	uCtx, uCancel := context.WithTimeout(context.Background(), 6*time.Second)
+	if info, uErr := p.refreshUsage(uCtx); uErr == nil && info.HasBalance {
+		val := info.Balance
+		endBal = &val
+		if startBal != nil {
+			diff := math.Max(0, math.Round((*startBal-val)*1000)/1000)
+			actualCost = &diff
+		}
+	}
+	uCancel()
+
+	endedAt := time.Now()
+	var durSec int64
+	var estCost float64
+	if !startedAt.IsZero() {
+		durSec = int64(endedAt.Sub(startedAt).Seconds())
+		if rate > 0 {
+			estCost = math.Round((rate*(float64(durSec)/3600.0))*1000) / 1000
+		}
+	}
+
+	inst.mu.Lock()
+	inst.state = protocol.StateStopped
+	if stopErr != nil {
+		inst.lastError = stopErr.Error()
+	}
+	inst.mu.Unlock()
+
+	p.mu.Lock()
+	delete(p.instances, inst.id)
+	p.mu.Unlock()
+
+	p.ledger.RecordStopped(inst.id, endedAt.UTC().Format(time.RFC3339), durSec, endBal, estCost, actualCost, reason)
+	p.notifyChanged()
+	return stopErr
+}
+
+func (p *Plugin) Invoke(ctx context.Context, action string, req protocol.ActionRequest) (protocol.ActionResponse, error) {
+	start := time.Now()
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "usage":
+		info, err := p.refreshUsage(ctx)
+		if err != nil {
+			return protocol.ActionResponse{}, err
+		}
+		b, _ := json.Marshal(info)
+		return protocol.ActionResponse{PluginID: p.id, Action: "usage", DurationMs: time.Since(start).Milliseconds(), Data: b}, nil
+	case "drive-scan":
+		snap, err := colab.ScanGoogleDrive(ctx, p.opts.RcloneConfig, p.opts.DriveRemote, p.opts.DriveRoot)
+		if err != nil {
+			return protocol.ActionResponse{}, err
+		}
+		p.driveCache.Save(snap)
+		b, _ := json.Marshal(snap)
+		return protocol.ActionResponse{PluginID: p.id, Action: "drive-scan", DurationMs: time.Since(start).Milliseconds(), Data: b}, nil
+	case "rescue":
+		res, err := colab.PullEncryptedRescue(ctx, p.opts.RcloneBin, p.opts.RcloneConfig, p.opts.RescueRemote, filepath.Join(p.host.GlobalDataDir, "rescued"))
+		if err != nil {
+			return protocol.ActionResponse{}, err
+		}
+		b, _ := json.Marshal(res)
+		return protocol.ActionResponse{PluginID: p.id, Action: "rescue", DurationMs: time.Since(start).Milliseconds(), Data: b}, nil
+	case "build-assets":
+		var bp BuildAssetsParams
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &bp); err != nil {
+				return protocol.ActionResponse{}, err
+			}
+		}
+		out, err := p.runBuildAssets(ctx, bp)
+		if err != nil {
+			return protocol.ActionResponse{}, err
+		}
+		b, _ := json.Marshal(map[string]any{"status": "ok", "output": out})
+		return protocol.ActionResponse{PluginID: p.id, Action: "build-assets", DurationMs: time.Since(start).Milliseconds(), Data: b}, nil
+	case "generate", "run-workflow":
+		return p.runGenerateAction(ctx, action, req, start)
+	default:
+		return protocol.ActionResponse{}, fmt.Errorf("unsupported action %q", action)
+	}
+}
+
+func (p *Plugin) runGenerateAction(ctx context.Context, action string, req protocol.ActionRequest, started time.Time) (protocol.ActionResponse, error) {
+	var gp comfyui.GenerateParams
+	if len(req.Params) > 0 {
+		if err := json.Unmarshal(req.Params, &gp); err != nil {
+			return protocol.ActionResponse{}, fmt.Errorf("decode %s params: %w", action, err)
+		}
+	}
+	instSum, err := p.Start(ctx, protocol.StartRequest{InstanceID: req.InstanceID})
+	if err != nil {
+		return protocol.ActionResponse{}, err
+	}
+
+	p.mu.Lock()
+	inst := p.instances[instSum.ID]
+	p.mu.Unlock()
+	if inst == nil {
+		return protocol.ActionResponse{}, fmt.Errorf("instance %q unavailable", instSum.ID)
+	}
+
+	inst.mu.Lock()
+	inst.activeJobs++
+	inst.lastActivityAt = time.Now()
+	localURL := inst.localURL
+	profName := inst.profile
+	sessionName := inst.sessionName
+	inst.mu.Unlock()
+	defer func() {
+		inst.mu.Lock()
+		inst.activeJobs--
+		inst.lastActivityAt = time.Now()
+		inst.mu.Unlock()
+	}()
+
+	_, profCfg, _ := p.resolveProfile(profName)
+	client := comfyui.NewClient(localURL)
+
+	var wf map[string]any
+	if action == "run-workflow" {
+		wf, err = comfyui.LoadExplicitWorkflow(gp, p.host.WorkflowsDir)
+		if err != nil {
+			return protocol.ActionResponse{}, err
+		}
+	} else {
+		baseWF, lErr := comfyui.LoadBaseSDXLWorkflow(p.host.WorkflowsDir)
+		if lErr != nil {
+			return protocol.ActionResponse{}, lErr
+		}
+		fallbackCkpt := profCfg.DefaultCheckpoint
+		if strings.TrimSpace(gp.Checkpoint) == "" {
+			if ckpts, cErr := client.ListCheckpoints(ctx); cErr == nil && len(ckpts) > 0 {
+				fallbackCkpt = ckpts[0]
+			}
+		}
+		wf, err = comfyui.BuildSDXLWorkflow(baseWF, gp, fallbackCkpt)
+		if err != nil {
+			return protocol.ActionResponse{}, err
+		}
+	}
+
+	promptID, err := client.SubmitPrompt(ctx, wf)
+	if err != nil {
+		return protocol.ActionResponse{}, err
+	}
+	files, err := client.WaitForOutputs(ctx, promptID)
+	if err != nil {
+		return protocol.ActionResponse{}, err
+	}
+
+	var artifacts []protocol.ArtifactInfo
+	for _, f := range files {
+		key := promptID + ":" + f.Subfolder + "/" + f.Filename
+		art, dErr := client.DownloadOutput(ctx, key, f, p.host.OutputDir)
+		if dErr != nil {
+			return protocol.ActionResponse{}, fmt.Errorf("download output %s failed: %w", f.Filename, dErr)
+		}
+		inst.syncMu.Lock()
+		inst.syncedKeys[key] = struct{}{}
+		inst.syncMu.Unlock()
+		artifacts = append(artifacts, protocol.ArtifactInfo{
+			Filename:   art.Filename,
+			LocalPath:  art.LocalPath,
+			DownloadEP: art.DownloadEP,
+			SizeBytes:  art.SizeBytes,
+		})
+		if !gp.KeepRemoteCopy {
+			remoteRel := path.Clean(path.Join(f.Subfolder, f.Filename))
+			if !strings.HasPrefix(remoteRel, "..") {
+				rmCtx, rmCancel := context.WithTimeout(context.Background(), protocol.ShortControlTimeout)
+				_ = p.colabCli.DeleteRemoteFile(rmCtx, sessionName, "/content/ComfyUI/output/"+remoteRel)
+				rmCancel()
+			}
+		}
+	}
+
+	data, _ := json.Marshal(map[string]any{"prompt_id": promptID})
+	return protocol.ActionResponse{
+		PluginID:   p.id,
+		InstanceID: instSum.ID,
+		Action:     action,
+		DurationMs: time.Since(started).Milliseconds(),
+		Data:       data,
+		Artifacts:  artifacts,
+	}, nil
+}
+
+func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (string, error) {
+	buildCtx, cancel := context.WithTimeout(ctx, protocol.BuildAssetsTimeout)
+	defer cancel()
+
+	profName, _, err := p.resolveProfile(req.Profile)
+	if err != nil {
+		return "", err
+	}
+	driveOAuth, err := rescue.ExtractDriveOAuth(p.opts.RcloneConfig, p.opts.DriveRemote)
+	if err != nil {
+		return "", fmt.Errorf("extract drive oauth failed: %w", err)
+	}
+	keep := req.KeepVersions
+	if keep <= 0 {
+		keep = p.opts.KeepVersions
+	}
+	cfgPayload := map[string]any{
+		"drive_root":     p.opts.DriveRoot,
+		"profile":        profName,
+		"version":        strings.TrimSpace(req.Version),
+		"pack_env":       req.PackEnv,
+		"incremental":    req.Incremental,
+		"custom_nodes":   req.CustomNodes,
+		"keep_versions":  keep,
+		"model_url":      strings.TrimSpace(req.ModelURL),
+		"model_filename": strings.TrimSpace(req.ModelFilename),
+		"model_subdir":   comfyui.DefaultSubdir(req.ModelSubdir),
+		"drive_oauth":    driveOAuth,
+	}
+	rawCfg, err := json.MarshalIndent(cfgPayload, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	hw := strings.TrimSpace(req.Hardware)
+	if hw == "" {
+		hw = "CPU"
+	}
+	session, _, err := p.colabCli.Provision(buildCtx, p.opts.SessionName+"-build", hw, req.HighMem, func(prefix, line string) {
+		p.emitLog("build", prefix, line)
+	})
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		sCtx, sCancel := context.WithTimeout(context.Background(), protocol.ShortControlTimeout)
+		defer sCancel()
+		_ = p.colabCli.Stop(sCtx, session)
+	}()
+
+	if err := p.colabCli.Upload(buildCtx, session, []colab.UploadItem{
+		{RemotePath: "/tmp/build_assets_cfg.json", Content: string(rawCfg)},
+		{RemotePath: "/tmp/build_assets_runner.py", Content: comfyui.BuildAssetsScript()},
+	}); err != nil {
+		return "", err
+	}
+	buildEnv := map[string]string{}
+	if hf, _ := p.creds.ResolveHFToken(); hf != "" {
+		buildEnv["HF_TOKEN"] = hf
+	}
+	return p.colabCli.Exec(buildCtx, session, comfyui.BuildAssetsScript(), int(protocol.BuildAssetsTimeout.Seconds()), buildEnv, "[build-assets]", func(prefix, line string) {
+		p.emitLog("build", prefix, line)
+	})
+}
+
+func (p *Plugin) runSupervision(ctx context.Context) {
+	wdTicker := time.NewTicker(protocol.WatchdogInterval)
+	defer wdTicker.Stop()
+	syncTicker := time.NewTicker(protocol.OutputSyncInterval)
+	defer syncTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-syncTicker.C:
+			p.mu.Lock()
+			insts := p.sortedInstancesLocked()
+			p.mu.Unlock()
+			if len(insts) == 0 {
+				continue
+			}
+			for _, inst := range insts {
+				inst.mu.Lock()
+				ready := inst.state == protocol.StateReady
+				inst.mu.Unlock()
+				if ready {
+					p.syncOneOutputs(ctx, inst)
+				}
+			}
+			p.notifyChanged()
+		case <-wdTicker.C:
+			p.watchdogTickAll(ctx)
+		}
+	}
+}
+
+func (p *Plugin) watchdogTickAll(ctx context.Context) {
+	p.mu.Lock()
+	insts := p.sortedInstancesLocked()
+	p.mu.Unlock()
+
+	for _, inst := range insts {
+		inst.mu.Lock()
+		if inst.state != protocol.StateReady {
+			inst.mu.Unlock()
+			continue
+		}
+		localURL := inst.localURL
+		startedAt := inst.startedAt
+		lastAct := inst.lastActivityAt
+		activeJobs := inst.activeJobs
+		inst.mu.Unlock()
+
+		busy := false
+		if localURL != "" {
+			if b, err := comfyui.NewClient(localURL).QueueBusy(ctx); err == nil && b {
+				busy = true
+				inst.mu.Lock()
+				inst.lastActivityAt = time.Now()
+				lastAct = inst.lastActivityAt
+				inst.mu.Unlock()
+			}
+		}
+
+		action := watchdog.Evaluate(
+			watchdog.Snapshot{
+				StartedAt:      startedAt,
+				LastActivityAt: lastAct,
+				Now:            time.Now(),
+				QueueBusy:      busy,
+				ActiveJobs:     activeJobs,
+			},
+			watchdog.Policy{
+				IdleTimeout: time.Duration(p.opts.LocalIdleSeconds) * time.Second,
+				HardMax:     time.Duration(p.opts.HardMaxSeconds) * time.Second,
+			},
+		)
+		if action == watchdog.ActionIdleStop || action == watchdog.ActionHardStop {
+			p.emitLog(inst.id, "[watchdog]", fmt.Sprintf("triggering %s", action))
+			if err := p.stopOneInstance(ctx, inst, string(action)); err != nil {
+				p.emitLog(inst.id, "[watchdog]", fmt.Sprintf("stop error: %v", err))
+			}
+		}
+	}
+}
+
+func (p *Plugin) syncOneOutputs(ctx context.Context, inst *runningInstance) int {
+	inst.mu.Lock()
+	localURL := inst.localURL
+	inst.mu.Unlock()
+	if localURL == "" {
+		return 0
+	}
+
+	inst.syncMu.Lock()
+	defer inst.syncMu.Unlock()
+	client := comfyui.NewClient(localURL)
+	entries, err := client.ListHistoryOutputs(ctx)
+	if err != nil || len(entries) == 0 {
+		return 0
+	}
+	pulled := 0
+	for _, e := range entries {
+		key := e.PromptID + ":" + e.File.Subfolder + "/" + e.File.Filename
+		if _, seen := inst.syncedKeys[key]; seen {
+			continue
+		}
+		art, dErr := client.DownloadOutput(ctx, key, e.File, p.host.OutputDir)
+		if dErr != nil {
+			continue
+		}
+		inst.syncedKeys[key] = struct{}{}
+		pulled++
+		p.emitLog(inst.id, "[sync]", fmt.Sprintf("auto-saved %s (%d bytes)", art.Filename, art.SizeBytes))
+		if p.host.Events != nil {
+			p.host.Events.EmitEvent("artifact.synced", map[string]any{
+				"plugin_id":   p.id,
+				"instance_id": inst.id,
+				"filename":    art.Filename,
+				"size_bytes":  art.SizeBytes,
+				"download_ep": art.DownloadEP,
+			})
+		}
+	}
+	if pulled > 0 {
+		inst.mu.Lock()
+		inst.lastActivityAt = time.Now()
+		inst.mu.Unlock()
+	}
+	return pulled
+}
+
+func (p *Plugin) startTunnel(inst *runningInstance, spec colab.TunnelSpec) {
+	p.stopTunnel(inst)
+	tCtx, cancel := context.WithCancel(context.Background())
+	inst.mu.Lock()
+	inst.tunnelCancel = cancel
+	inst.mu.Unlock()
+
+	colab.StartTunnelSupervisor(tCtx, spec, func(alive bool) {
+		inst.mu.Lock()
+		inst.tunnelAlive = alive
+		inst.mu.Unlock()
+	}, func(line string) {
+		p.emitLog(inst.id, "[tunnel]", line)
+	})
+}
+
+func (p *Plugin) stopTunnel(inst *runningInstance) {
+	inst.mu.Lock()
+	cancel := inst.tunnelCancel
+	inst.tunnelCancel = nil
+	inst.tunnelAlive = false
+	inst.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// HTTPHandler exposes the unified private API under /api/plugins/<id>/* for this plugin's cockpit UI.
+func (p *Plugin) HTTPHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/overview", func(w http.ResponseWriter, _ *http.Request) {
+		profs := make([]string, 0, len(p.opts.Profiles))
+		for k := range p.opts.Profiles {
+			profs = append(profs, k)
+		}
+		sort.Strings(profs)
+		recs, sum := p.ledger.List()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"plugin_id":        p.id,
+			"default_hardware": p.opts.DefaultHardware,
+			"default_profile":  p.opts.DefaultProfile,
+			"profiles":         profs,
+			"hardware_catalog": colab.HardwareCatalog(),
+			"drive_root":       p.opts.DriveRoot,
+			"usage":            p.ledger.LastUsage(),
+			"instances":        p.richInstances(),
+			"records":          recs,
+			"ledger_summary":   sum,
+			"models":           p.models.List(),
+			"credentials":      p.creds.Status(),
+			"drive_cache":      p.driveCache.Load(),
+			"outputs":          comfyui.ListRecentOutputs(p.host.OutputDir, 40),
+		})
+	})
+	mux.HandleFunc("/credentials", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, p.creds.Status())
+		case http.MethodPost:
+			var body struct {
+				HFToken string `json:"hf_token"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			st, err := p.creds.SetHFToken(body.HFToken)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, st)
+		case http.MethodDelete:
+			st, err := p.creds.ClearHFToken()
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, st)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
+		}
+	})
+	mux.HandleFunc("/usage/refresh", func(w http.ResponseWriter, r *http.Request) {
+		uCtx, cancel := context.WithTimeout(r.Context(), protocol.ShortControlTimeout)
+		defer cancel()
+		info, err := p.refreshUsage(uCtx)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, info)
+	})
+	mux.HandleFunc("/drive/scan", func(w http.ResponseWriter, r *http.Request) {
+		snap, err := colab.ScanGoogleDrive(r.Context(), p.opts.RcloneConfig, p.opts.DriveRemote, p.opts.DriveRoot)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			return
+		}
+		p.driveCache.Save(snap)
+		writeJSON(w, http.StatusOK, snap)
+	})
+	mux.HandleFunc("/rescue", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		res, err := colab.PullEncryptedRescue(r.Context(), p.opts.RcloneBin, p.opts.RcloneConfig, p.opts.RescueRemote, filepath.Join(p.host.GlobalDataDir, "rescued"))
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("/models", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]any{"models": p.models.List()})
+		case http.MethodPost:
+			var m comfyui.CatalogModel
+			if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			list, err := p.models.Add(m)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"models": list})
+		case http.MethodDelete:
+			list := p.models.Remove(r.URL.Query().Get("filename"))
+			writeJSON(w, http.StatusOK, map[string]any{"models": list})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
+		}
+	})
+	mux.HandleFunc("/ledger", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			recs, sum := p.ledger.List()
+			writeJSON(w, http.StatusOK, map[string]any{"records": recs, "summary": sum})
+		case http.MethodDelete:
+			p.ledger.Clear()
+			writeJSON(w, http.StatusOK, map[string]any{"cleared": true})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or DELETE"})
+		}
+	})
+	mux.HandleFunc("/instances/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		var body struct {
+			InstanceID     string   `json:"instance_id,omitempty"`
+			Profile        string   `json:"profile,omitempty"`
+			Version        string   `json:"version,omitempty"`
+			Hardware       string   `json:"hardware,omitempty"`
+			HighMem        bool     `json:"high_mem,omitempty"`
+			LocalPort      int      `json:"local_port,omitempty"`
+			SelectedModels []string `json:"selected_models,omitempty"`
+			SkipAssets     bool     `json:"skip_assets,omitempty"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawParams, _ := json.Marshal(StartParams{
+			Profile:        body.Profile,
+			Version:        body.Version,
+			Hardware:       body.Hardware,
+			HighMem:        body.HighMem,
+			LocalPort:      body.LocalPort,
+			SelectedModels: body.SelectedModels,
+			SkipAssets:     body.SkipAssets,
+		})
+		sum, err := p.Start(r.Context(), protocol.StartRequest{
+			PluginID:   p.id,
+			InstanceID: body.InstanceID,
+			Params:     rawParams,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, sum)
+	})
+	mux.HandleFunc("/instances/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		var body struct {
+			InstanceID string `json:"instance_id,omitempty"`
+			Reason     string `json:"reason,omitempty"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := p.Stop(r.Context(), body.InstanceID, body.Reason); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"instances": p.richInstances()})
+	})
+	return mux
+}
+
+func ptrIfPos(v float64) *float64 {
+	if v <= 0 {
+		return nil
+	}
+	cp := v
+	return &cp
+}
+
+func sanitizeSessionName(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('-')
+		}
+	}
+	if b.Len() == 0 {
+		return "comfy"
+	}
+	return b.String()
+}
+
+func formatDurationShort(sec int64) string {
+	if sec < 0 {
+		sec = 0
+	}
+	m := sec / 60
+	s := sec % 60
+	if m >= 60 {
+		return fmt.Sprintf("%dh %dm", m/60, m%60)
+	}
+	return fmt.Sprintf("%dm %ds", m, s)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+var (
+	_ plugin.ScenarioPlugin    = (*Plugin)(nil)
+	_ plugin.UIProvider        = (*Plugin)(nil)
+	_ plugin.HTTPRouteProvider = (*Plugin)(nil)
+)

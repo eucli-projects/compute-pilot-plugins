@@ -1,0 +1,11 @@
+# Compiled binaries & test artifacts
+*.exe
+*.test
+*.out
+dist/
+.tmp/
+
+# Local runtime state & secrets
+data/
+.env
+*.local.json
