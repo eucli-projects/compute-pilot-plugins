@@ -1,45 +1,46 @@
 {
-  "generatedAt": "2026-12-14T10:19:16.1128627Z",
+  "generatedAt": "2026-12-14T15:25:47.9456857Z",
   "plugins": [
     {
       "assets": [
         {
-          "downloadUrl": "https://github.com/noelle-silva/compute-pilot-plugins/releases/download/comfyui-colab-v0.4.0/comfyui-colab-v0.4.0-windows-x86_64.zip",
-          "name": "comfyui-colab-v0.4.0-windows-x86_64.zip",
-          "sha256": "0683950cd2fdf0701447d55a7c0543cbfd79e78a18f94b583847d25c55c29441",
-          "sizeBytes": 3537240
+          "downloadUrl": "https://github.com/noelle-silva/compute-pilot-plugins/releases/download/comfyui-colab-v0.5.0/comfyui-colab-v0.5.0-windows-x86_64.zip",
+          "name": "comfyui-colab-v0.5.0-windows-x86_64.zip",
+          "sha256": "405efaeb5227c598e1d2aa9d2325b6d1a035d6680961c342d36f24929d740056",
+          "sizeBytes": 3598351
         },
         {
-          "downloadUrl": "https://github.com/noelle-silva/compute-pilot-plugins/releases/download/comfyui-colab-v0.4.0/SHA256SUMS.txt",
+          "downloadUrl": "https://github.com/noelle-silva/compute-pilot-plugins/releases/download/comfyui-colab-v0.5.0/SHA256SUMS.txt",
           "name": "SHA256SUMS.txt",
-          "sha256": "54c2f1bd4e462afe22a36984a6d9ef7fb5c5a142560c1e4301433ce2f6269bb4",
+          "sha256": "5ab4a94626a9620bbdaad73167c56f1cd9b961560188bf3232a886357f255669",
           "sizeBytes": 106
         }
       ],
-      "description": "一站式 Google Colab 算力部署 ComfyUI 场景插件（全档位 GPU/TPU/CPU 参数与评分、余额账本、Drive 整合包、多模型、多实例并发与断网加密抢救）",
+      "description": "一站式 Google Colab 算力部署 ComfyUI 场景插件（多账号并发隔离账号池、全档位 GPU/TPU/CPU 参数与评分、余额账本、Drive 整合包、多模型、多实例并发与断网加密抢救）",
       "id": "comfyui-colab",
       "name": "ComfyUI × Colab",
       "platforms": {
         "windows-x86_64": {
           "executable": "comfyui-colab-plugin.exe",
-          "fileName": "comfyui-colab-v0.4.0-windows-x86_64.zip",
-          "sha256": "0683950cd2fdf0701447d55a7c0543cbfd79e78a18f94b583847d25c55c29441",
-          "sizeBytes": 3537240,
-          "url": "https://github.com/noelle-silva/compute-pilot-plugins/releases/download/comfyui-colab-v0.4.0/comfyui-colab-v0.4.0-windows-x86_64.zip"
+          "fileName": "comfyui-colab-v0.5.0-windows-x86_64.zip",
+          "sha256": "405efaeb5227c598e1d2aa9d2325b6d1a035d6680961c342d36f24929d740056",
+          "sizeBytes": 3598351,
+          "url": "https://github.com/noelle-silva/compute-pilot-plugins/releases/download/comfyui-colab-v0.5.0/comfyui-colab-v0.5.0-windows-x86_64.zip"
         }
       },
       "protocolVersion": 1,
-      "releaseUrl": "https://github.com/noelle-silva/compute-pilot-plugins/releases/tag/comfyui-colab-v0.4.0",
-      "tag": "comfyui-colab-v0.4.0",
+      "releaseUrl": "https://github.com/noelle-silva/compute-pilot-plugins/releases/tag/comfyui-colab-v0.5.0",
+      "tag": "comfyui-colab-v0.5.0",
       "tags": [
+        "Colab 多账号",
         "Colab GPU/TPU",
         "ComfyUI",
         "Drive 整合包",
         "加密抢救",
         "多实例"
       ],
-      "updatedAt": "2026-12-14T10:19:16.1128627Z",
-      "version": "0.4.0"
+      "updatedAt": "2026-12-14T15:25:47.9456857Z",
+      "version": "0.5.0"
     }
   ]
 }
