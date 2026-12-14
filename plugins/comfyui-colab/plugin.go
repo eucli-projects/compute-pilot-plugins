@@ -63,6 +63,7 @@ type Plugin struct {
 	accounts   *colab.AccountStore
 	oauth      *colab.OAuthFlowManager
 	ledger     *colab.LedgerStore
+	driveCfg   *colab.DriveConfigStore
 	driveCache *colab.DriveCacheStore
 	models     *comfyui.ModelCatalogStore
 	creds      *comfyui.CredentialsStore
@@ -94,6 +95,7 @@ func Factory(id string, raw map[string]any) (plugin.ScenarioPlugin, error) {
 		accounts:   colab.NewAccountStore(),
 		oauth:      colab.NewOAuthFlowManager(),
 		ledger:     colab.NewLedgerStore(),
+		driveCfg:   colab.NewDriveConfigStore(),
 		driveCache: colab.NewDriveCacheStore(),
 		models:     comfyui.NewModelCatalogStore(),
 		creds:      comfyui.NewCredentialsStore(),
@@ -119,6 +121,9 @@ func (p *Plugin) Init(_ context.Context, host plugin.HostContext) error {
 		return err
 	}
 	if err := p.ledger.SetDir(host.DataDir); err != nil {
+		return err
+	}
+	if err := p.driveCfg.SetDir(host.DataDir); err != nil {
 		return err
 	}
 	if err := p.driveCache.SetDir(host.DataDir); err != nil {
@@ -425,6 +430,75 @@ func (p *Plugin) overviewUsage() *colab.UsageInfo {
 	}
 }
 
+func (p *Plugin) effectiveDriveRoot() string {
+	return p.driveCfg.EffectiveDriveRoot(p.opts.DriveRoot)
+}
+
+func (p *Plugin) resolveDriveOAuth() (*rescue.DriveOAuth, error) {
+	if o := p.driveCfg.DriveOAuth(); o != nil {
+		return o, nil
+	}
+	if strings.TrimSpace(p.opts.RcloneConfig) != "" && strings.TrimSpace(p.opts.DriveRemote) != "" {
+		return rescue.ExtractDriveOAuth(p.opts.RcloneConfig, p.opts.DriveRemote)
+	}
+	return nil, nil
+}
+
+func (p *Plugin) resolveRescueCrypt() (*rescue.CryptInfo, error) {
+	if c := p.driveCfg.RescueCrypt(); c != nil {
+		return c, nil
+	}
+	if strings.TrimSpace(p.opts.RcloneConfig) != "" && strings.TrimSpace(p.opts.RescueRemote) != "" {
+		return rescue.ExtractRescueCrypt(p.opts.RcloneConfig, p.opts.RescueRemote)
+	}
+	return nil, nil
+}
+
+func (p *Plugin) applyPortableSSH(cli *colab.Client) *colab.Client {
+	if cli == nil {
+		return nil
+	}
+	if strings.TrimSpace(p.opts.SSHIdentityKey) != "" || strings.TrimSpace(p.opts.SSHIdentityPub) != "" {
+		return cli
+	}
+	if keyPath, pubPath, _, err := p.driveCfg.EnsurePortableSSHKey(); err == nil {
+		return cli.WithSSHIdentity(keyPath, pubPath)
+	}
+	return cli
+}
+
+func (p *Plugin) driveConfigStatus() colab.DriveConfigStatus {
+	hostHasDrive := strings.TrimSpace(p.opts.RcloneConfig) != "" && strings.TrimSpace(p.opts.DriveRemote) != ""
+	hostHasRescue := strings.TrimSpace(p.opts.RcloneConfig) != "" && strings.TrimSpace(p.opts.RescueRemote) != ""
+	hostHasSSH := strings.TrimSpace(p.opts.SSHIdentityKey) != "" && strings.TrimSpace(p.opts.SSHIdentityPub) != ""
+	return p.driveCfg.Status(p.opts.DriveRoot, hostHasDrive, hostHasRescue, hostHasSSH)
+}
+
+func (p *Plugin) runDriveScan(ctx context.Context) (colab.DriveScanSnapshot, error) {
+	oauth, err := p.resolveDriveOAuth()
+	if err != nil {
+		return colab.DriveScanSnapshot{}, err
+	}
+	snap, err := colab.ScanGoogleDriveWithOAuth(ctx, oauth, p.effectiveDriveRoot())
+	if err != nil {
+		return colab.DriveScanSnapshot{}, err
+	}
+	p.driveCache.Save(snap)
+	return snap, nil
+}
+
+func (p *Plugin) runEncryptedRescue(ctx context.Context) (map[string]any, error) {
+	rescueInfo, err := p.resolveRescueCrypt()
+	if err != nil {
+		return nil, fmt.Errorf("read rescue crypt config: %w", err)
+	}
+	oauth, err := p.resolveDriveOAuth()
+	if err != nil {
+		return nil, fmt.Errorf("read drive oauth config: %w", err)
+	}
+	return colab.PullEncryptedRescueWithOAuth(ctx, oauth, rescueInfo, filepath.Join(p.host.GlobalDataDir, "rescued"))
+}
+
 func (p *Plugin) resolveColabClient(accountID string) (*colab.Client, colab.AccountMeta, bool, error) {
 	reqID := strings.TrimSpace(accountID)
 	if strings.EqualFold(reqID, "system") {
@@ -728,24 +802,18 @@ func (p *Plugin) bootInstance(
 		}
 	}()
 
-	var driveOAuth *rescue.DriveOAuth
-	if strings.TrimSpace(p.opts.RcloneConfig) != "" && strings.TrimSpace(p.opts.DriveRemote) != "" {
-		driveOAuth, err = rescue.ExtractDriveOAuth(p.opts.RcloneConfig, p.opts.DriveRemote)
-		if err != nil {
-			return session, startBal, 0, fmt.Errorf("extract drive oauth failed: %w", err)
-		}
+	driveOAuth, err := p.resolveDriveOAuth()
+	if err != nil {
+		return session, startBal, 0, fmt.Errorf("extract drive oauth failed: %w", err)
 	}
-	var rescueInfo *rescue.CryptInfo
-	if strings.TrimSpace(p.opts.RcloneConfig) != "" && strings.TrimSpace(p.opts.RescueRemote) != "" {
-		rescueInfo, err = rescue.ExtractRescueCrypt(p.opts.RcloneConfig, p.opts.RescueRemote)
-		if err != nil {
-			return session, startBal, 0, fmt.Errorf("extract rescue crypt failed: %w", err)
-		}
+	rescueInfo, err := p.resolveRescueCrypt()
+	if err != nil {
+		return session, startBal, 0, fmt.Errorf("extract rescue crypt failed: %w", err)
 	}
 
 	models, activeCkpt, _ := p.models.ResolveBundlesAndModels(profCfg, params.SelectedBundles, params.SelectedModels)
 	bootCfg := map[string]any{
-		"drive_root":           p.opts.DriveRoot,
+		"drive_root":           p.effectiveDriveRoot(),
 		"profile":              profName,
 		"version":              strings.TrimSpace(params.Version),
 		"direct_models":        models,
@@ -787,6 +855,7 @@ func (p *Plugin) bootInstance(
 		return session, startBal, 0, err
 	}
 
+	instCli = p.applyPortableSSH(instCli)
 	spec := instCli.BuildTunnelSpec(session, inst.localURL, p.opts.RemotePort)
 	p.startTunnel(inst, spec)
 
@@ -922,15 +991,14 @@ func (p *Plugin) Invoke(ctx context.Context, action string, req protocol.ActionR
 		b, _ := json.Marshal(info)
 		return protocol.ActionResponse{PluginID: p.id, Action: "usage", DurationMs: time.Since(start).Milliseconds(), Data: b}, nil
 	case "drive-scan":
-		snap, err := colab.ScanGoogleDrive(ctx, p.opts.RcloneConfig, p.opts.DriveRemote, p.opts.DriveRoot)
+		snap, err := p.runDriveScan(ctx)
 		if err != nil {
 			return protocol.ActionResponse{}, err
 		}
-		p.driveCache.Save(snap)
 		b, _ := json.Marshal(snap)
 		return protocol.ActionResponse{PluginID: p.id, Action: "drive-scan", DurationMs: time.Since(start).Milliseconds(), Data: b}, nil
 	case "rescue":
-		res, err := colab.PullEncryptedRescue(ctx, p.opts.RcloneBin, p.opts.RcloneConfig, p.opts.RescueRemote, filepath.Join(p.host.GlobalDataDir, "rescued"))
+		res, err := p.runEncryptedRescue(ctx)
 		if err != nil {
 			return protocol.ActionResponse{}, err
 		}
@@ -1074,9 +1142,12 @@ func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (str
 	if err != nil {
 		return "", err
 	}
-	driveOAuth, err := rescue.ExtractDriveOAuth(p.opts.RcloneConfig, p.opts.DriveRemote)
+	driveOAuth, err := p.resolveDriveOAuth()
 	if err != nil {
 		return "", fmt.Errorf("extract drive oauth failed: %w", err)
+	}
+	if driveOAuth == nil {
+		return "", fmt.Errorf("未配置 Google Drive 凭证，请先在「模型与网盘 → Google Drive 整合包」中一键导入或手动配置")
 	}
 	keep := req.KeepVersions
 	if keep <= 0 {
@@ -1087,7 +1158,7 @@ func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (str
 		return "", err
 	}
 	cfgPayload := map[string]any{
-		"drive_root":       p.opts.DriveRoot,
+		"drive_root":       p.effectiveDriveRoot(),
 		"profile":          profName,
 		"version":          strings.TrimSpace(req.Version),
 		"pack_env":         req.PackEnv,
@@ -1315,7 +1386,8 @@ func (p *Plugin) HTTPHandler() http.Handler {
 			"default_profile":    p.opts.DefaultProfile,
 			"profiles":           profs,
 			"hardware_catalog":   colab.HardwareCatalog(),
-			"drive_root":         p.opts.DriveRoot,
+			"drive_root":         p.effectiveDriveRoot(),
+			"drive_config":       p.driveConfigStatus(),
 			"accounts":           p.accountViews(),
 			"default_account_id": defAccID,
 			"usage":              p.overviewUsage(),
@@ -1601,13 +1673,96 @@ func (p *Plugin) HTTPHandler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, info)
 	})
+	mux.HandleFunc("/drive/config", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, p.driveConfigStatus())
+		case http.MethodPost:
+			var body colab.DriveConfigManualUpdate
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			if err := p.driveCfg.UpdateManual(body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, p.driveConfigStatus())
+		case http.MethodDelete:
+			if err := p.driveCfg.Clear(); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, p.driveConfigStatus())
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
+		}
+	})
+	mux.HandleFunc("/drive/import-rclone", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		var body struct {
+			RcloneConfig string `json:"rclone_config,omitempty"`
+			DriveRemote  string `json:"drive_remote,omitempty"`
+			RescueRemote string `json:"rescue_remote,omitempty"`
+			DriveRoot    string `json:"drive_root,omitempty"`
+			SkipScan     bool   `json:"skip_scan,omitempty"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		impRes, err := p.driveCfg.ImportFromRcloneConfig(
+			r.Context(),
+			p.opts.RcloneBin,
+			body.RcloneConfig,
+			body.DriveRemote,
+			body.RescueRemote,
+			body.DriveRoot,
+		)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		var snap *colab.DriveScanSnapshot
+		scanErrStr := ""
+		if !body.SkipScan {
+			scanCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			s, sErr := p.runDriveScan(scanCtx)
+			cancel()
+			if sErr != nil {
+				scanErrStr = sErr.Error()
+			} else {
+				snap = &s
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"drive_config": p.driveConfigStatus(),
+			"import":       impRes,
+			"snapshot":     snap,
+			"scan_error":   scanErrStr,
+		})
+	})
+	mux.HandleFunc("/drive/ssh/ensure", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		_, _, created, err := p.driveCfg.EnsurePortableSSHKey()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"created":      created,
+			"drive_config": p.driveConfigStatus(),
+		})
+	})
 	mux.HandleFunc("/drive/scan", func(w http.ResponseWriter, r *http.Request) {
-		snap, err := colab.ScanGoogleDrive(r.Context(), p.opts.RcloneConfig, p.opts.DriveRemote, p.opts.DriveRoot)
+		snap, err := p.runDriveScan(r.Context())
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
 			return
 		}
-		p.driveCache.Save(snap)
 		writeJSON(w, http.StatusOK, snap)
 	})
 	mux.HandleFunc("/rescue", func(w http.ResponseWriter, r *http.Request) {
@@ -1615,7 +1770,7 @@ func (p *Plugin) HTTPHandler() http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
 			return
 		}
-		res, err := colab.PullEncryptedRescue(r.Context(), p.opts.RcloneBin, p.opts.RcloneConfig, p.opts.RescueRemote, filepath.Join(p.host.GlobalDataDir, "rescued"))
+		res, err := p.runEncryptedRescue(r.Context())
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
 			return

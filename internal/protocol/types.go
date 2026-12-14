@@ -42,7 +42,7 @@ const (
 	DefaultKeepVersions   = 3
 	HeaderAPIKey          = "X-API-Key"
 	ServerReadySignalPref = "[compute-pilotd] READY"
-	ServerVersion         = "0.6.0"
+	ServerVersion         = "0.7.0"
 )
 
 // MetricItem is a plugin-defined display badge/metric rendered generically by host UIs.

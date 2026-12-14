@@ -435,3 +435,138 @@ func TestFreeSubdirAndModelBundlesHTTPRoutes(t *testing.T) {
 		t.Fatalf("expected 0 bundles after delete")
 	}
 }
+
+func TestPortableDriveConfigImportManualPersistenceAndZeroSecretLeak(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "plugin")
+	outDir := filepath.Join(tmp, "outputs")
+	confPath := filepath.Join(tmp, "local_rclone.conf")
+
+	testClientVal := "dummy-client-val"
+	testRefreshVal := "dummy-refresh-val"
+	testPassVal := "dummy-pass-val"
+	rcloneContent := `[personal_drive]
+type = drive
+client_id = cid-sample-1234567890
+client_secret = ` + testClientVal + `
+token = {"access_token":"at","refresh_token":"` + testRefreshVal + `"}
+
+[personal_rescue]
+type = crypt
+remote = personal_drive:ComfyUI_Colab/rescue_enc
+password = ` + testPassVal + `
+password2 = salt-demo
+`
+	if err := os.WriteFile(confPath, []byte(rcloneContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	makePlugin := func() *Plugin {
+		raw, err := Factory("comfyui-colab", map[string]any{
+			"default_hardware": "L4",
+			"default_profile":  "image",
+			"rclone_bin":       "nonexistent-rclone-bin",
+		})
+		if err != nil {
+			t.Fatalf("Factory failed: %v", err)
+		}
+		pl := raw.(*Plugin)
+		if err := pl.Init(context.Background(), plugin.HostContext{
+			PluginID:      "comfyui-colab",
+			DataDir:       dataDir,
+			GlobalDataDir: tmp,
+			OutputDir:     outDir,
+		}); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		return pl
+	}
+
+	p1 := makePlugin()
+	hp1 := p1.HTTPHandler()
+
+	// Clean-room initial state must have drive/rescue/ssh unconfigured
+	recInit := httptest.NewRecorder()
+	hp1.ServeHTTP(recInit, httptest.NewRequest(http.MethodGet, "/drive/config", nil))
+	if recInit.Code != http.StatusOK {
+		t.Fatalf("GET /drive/config failed: %d", recInit.Code)
+	}
+	var stInit colab.DriveConfigStatus
+	if err := json.Unmarshal(recInit.Body.Bytes(), &stInit); err != nil || stInit.DriveConfigured || stInit.RescueConfigured || stInit.DriveRoot != "ComfyUI_Colab" {
+		t.Fatalf("unexpected clean-room drive config: %+v err=%v", stInit, err)
+	}
+
+	// 1-click import from rclone.conf (skip_scan=true in unit test to avoid external network)
+	impPayload, _ := json.Marshal(map[string]any{
+		"rclone_config": confPath,
+		"drive_root":    "ComfyUI_Colab",
+		"skip_scan":     true,
+	})
+	recImp := httptest.NewRecorder()
+	hp1.ServeHTTP(recImp, httptest.NewRequest(http.MethodPost, "/drive/import-rclone", bytes.NewReader(impPayload)))
+	if recImp.Code != http.StatusOK {
+		t.Fatalf("POST /drive/import-rclone failed: %d %s", recImp.Code, recImp.Body.String())
+	}
+	for _, secret := range []string{testClientVal, testRefreshVal, testPassVal} {
+		if bytes.Contains(recImp.Body.Bytes(), []byte(secret)) {
+			t.Fatalf("POST /drive/import-rclone leaked secret %q: %s", secret, recImp.Body.String())
+		}
+	}
+	_ = p1.Shutdown(context.Background())
+
+	// Reload plugin on same DataDir -> portable Drive, Rescue, and SSH keypair must persist!
+	p2 := makePlugin()
+	defer func() { _ = p2.Shutdown(context.Background()) }()
+	hp2 := p2.HTTPHandler()
+
+	recOv := httptest.NewRecorder()
+	hp2.ServeHTTP(recOv, httptest.NewRequest(http.MethodGet, "/overview", nil))
+	if recOv.Code != http.StatusOK {
+		t.Fatalf("GET /overview failed: %d", recOv.Code)
+	}
+	for _, secret := range []string{testClientVal, testRefreshVal, testPassVal} {
+		if bytes.Contains(recOv.Body.Bytes(), []byte(secret)) {
+			t.Fatalf("GET /overview leaked secret %q", secret)
+		}
+	}
+	var ov struct {
+		DriveRoot   string                  `json:"drive_root"`
+		DriveConfig colab.DriveConfigStatus `json:"drive_config"`
+	}
+	if err := json.Unmarshal(recOv.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if !ov.DriveConfig.DriveConfigured || ov.DriveConfig.DriveSource != "plugin_data" ||
+		!ov.DriveConfig.RescueConfigured || ov.DriveConfig.RescueSource != "plugin_data" ||
+		!ov.DriveConfig.SSHKeyConfigured || ov.DriveConfig.SSHKeySource != "plugin_data" {
+		t.Fatalf("unexpected persisted DriveConfigStatus in /overview: %+v", ov.DriveConfig)
+	}
+
+	// Manual update of drive_root via POST /drive/config
+	recUpd := httptest.NewRecorder()
+	hp2.ServeHTTP(recUpd, httptest.NewRequest(http.MethodPost, "/drive/config", bytes.NewBufferString(`{"drive_root":"Custom_Comfy_Root"}`)))
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("POST /drive/config failed: %d %s", recUpd.Code, recUpd.Body.String())
+	}
+	if p2.effectiveDriveRoot() != "Custom_Comfy_Root" {
+		t.Fatalf("expected updated drive_root=Custom_Comfy_Root, got %q", p2.effectiveDriveRoot())
+	}
+
+	// Idempotent POST /drive/ssh/ensure
+	recSSH := httptest.NewRecorder()
+	hp2.ServeHTTP(recSSH, httptest.NewRequest(http.MethodPost, "/drive/ssh/ensure", nil))
+	if recSSH.Code != http.StatusOK {
+		t.Fatalf("POST /drive/ssh/ensure failed: %d %s", recSSH.Code, recSSH.Body.String())
+	}
+
+	// DELETE /drive/config clears portable Drive & Rescue config cleanly
+	recClr := httptest.NewRecorder()
+	hp2.ServeHTTP(recClr, httptest.NewRequest(http.MethodDelete, "/drive/config", nil))
+	if recClr.Code != http.StatusOK {
+		t.Fatalf("DELETE /drive/config failed: %d %s", recClr.Code, recClr.Body.String())
+	}
+	var stCleared colab.DriveConfigStatus
+	if err := json.Unmarshal(recClr.Body.Bytes(), &stCleared); err != nil || stCleared.DriveConfigured || stCleared.RescueConfigured || !stCleared.SSHKeyConfigured {
+		t.Fatalf("unexpected DriveConfigStatus after DELETE: %+v err=%v", stCleared, err)
+	}
+}
