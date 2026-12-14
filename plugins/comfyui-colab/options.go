@@ -42,6 +42,7 @@ type Options struct {
 
 // StartParams defines the JSON payload accepted in StartRequest.Params by comfyui-colab.
 type StartParams struct {
+	AccountID      string   `json:"account_id,omitempty"`
 	Profile        string   `json:"profile,omitempty"`
 	Version        string   `json:"version,omitempty"`
 	Hardware       string   `json:"hardware,omitempty"`
@@ -53,6 +54,7 @@ type StartParams struct {
 
 // BuildAssetsParams defines the JSON payload for the "build-assets" action.
 type BuildAssetsParams struct {
+	AccountID     string   `json:"account_id,omitempty"`
 	Profile       string   `json:"profile,omitempty"`
 	Version       string   `json:"version,omitempty"`
 	Hardware      string   `json:"hardware,omitempty"`

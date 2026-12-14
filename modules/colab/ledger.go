@@ -59,6 +59,9 @@ type LedgerRecord struct {
 	ID             string   `json:"id"`
 	InstanceID     string   `json:"instance_id"`
 	SessionName    string   `json:"session_name"`
+	AccountID      string   `json:"account_id,omitempty"`
+	AccountLabel   string   `json:"account_label,omitempty"`
+	AccountEmail   string   `json:"account_email,omitempty"`
 	Profile        string   `json:"profile,omitempty"`
 	Hardware       string   `json:"hardware,omitempty"`
 	HighMem        bool     `json:"high_mem,omitempty"`
@@ -190,19 +193,26 @@ func (s *LedgerStore) RecordStopped(instID, endedAt string, durSec int64, endBal
 }
 
 func (s *LedgerStore) RecordFailed(instID, sessionName, profile, hardware, reason string) {
+	s.RecordFailedWithAccount(instID, sessionName, "", "", "", profile, hardware, reason)
+}
+
+func (s *LedgerStore) RecordFailedWithAccount(instID, sessionName, accountID, accountLabel, accountEmail, profile, hardware, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC().Format(time.RFC3339)
 	rec := LedgerRecord{
-		ID:          time.Now().UTC().Format("20060102150405") + "-" + instID,
-		InstanceID:  instID,
-		SessionName: sessionName,
-		Profile:     profile,
-		Hardware:    hardware,
-		Status:      "failed",
-		StartedAt:   now,
-		EndedAt:     now,
-		Reason:      reason,
+		ID:           time.Now().UTC().Format("20060102150405") + "-" + instID,
+		InstanceID:   instID,
+		SessionName:  sessionName,
+		AccountID:    accountID,
+		AccountLabel: accountLabel,
+		AccountEmail: accountEmail,
+		Profile:      profile,
+		Hardware:     hardware,
+		Status:       "failed",
+		StartedAt:    now,
+		EndedAt:      now,
+		Reason:       reason,
 	}
 	s.records = append([]LedgerRecord{rec}, s.records...)
 	if len(s.records) > 200 {

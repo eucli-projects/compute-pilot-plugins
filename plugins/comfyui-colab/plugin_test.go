@@ -111,3 +111,112 @@ func TestScenarioAssemblyOverviewIncludesFullHardwareCatalogAndModelCRUD(t *test
 		t.Fatalf("DELETE /credentials failed: %d %s", recDel.Code, recDel.Body.String())
 	}
 }
+
+func TestMultiAccountPoolEndpointsZeroSecretLeakAndActiveGuard(t *testing.T) {
+	tmp := t.TempDir()
+	rawPlugin, err := Factory("comfyui-colab", map[string]any{
+		"default_hardware": "L4",
+		"default_profile":  "image",
+	})
+	if err != nil {
+		t.Fatalf("Factory failed: %v", err)
+	}
+	p := rawPlugin.(*Plugin)
+	if err := p.Init(context.Background(), plugin.HostContext{
+		PluginID:      "comfyui-colab",
+		DataDir:       filepath.Join(tmp, "plugin"),
+		GlobalDataDir: tmp,
+		OutputDir:     filepath.Join(tmp, "outputs"),
+	}); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	secretPro := "1//secret-refresh-pro"
+	secretUltra := "1//secret-refresh-ultra"
+	accPro, _, err := p.accounts.UpsertAuthorizedUser(colab.AuthorizedUserCredentials{
+		ClientID:     "cid-test",
+		ClientSecret: "csec-test",
+		RefreshToken: secretPro,
+	}, colab.AccountMeta{
+		Label:  "Pro 主号",
+		Email:  "pro@example.com",
+		Tier:   "Pro",
+		Source: "system_import",
+	})
+	if err != nil {
+		t.Fatalf("upsert pro: %v", err)
+	}
+	accUltra, _, err := p.accounts.UpsertAuthorizedUser(colab.AuthorizedUserCredentials{
+		ClientID:     "cid-test",
+		ClientSecret: "csec-test",
+		RefreshToken: secretUltra,
+	}, colab.AccountMeta{
+		Label:  "Ultra 2000",
+		Email:  "ultra@example.com",
+		Tier:   "Ultra",
+		Source: "oauth_web",
+	})
+	if err != nil {
+		t.Fatalf("upsert ultra: %v", err)
+	}
+	_ = p.accounts.SaveUsage(accPro.ID, colab.UsageInfo{Balance: 198.5, HasBalance: true, HourlyRate: 0, HasRate: true}, "")
+	_ = p.accounts.SaveUsage(accUltra.ID, colab.UsageInfo{Balance: 2000, HasBalance: true, HourlyRate: 2.5, HasRate: true}, "")
+
+	hp := p.HTTPHandler()
+
+	// Overview must expose both accounts + aggregated 2198.5 CU and ZERO secrets
+	recOv := httptest.NewRecorder()
+	hp.ServeHTTP(recOv, httptest.NewRequest(http.MethodGet, "/overview", nil))
+	if recOv.Code != http.StatusOK {
+		t.Fatalf("GET /overview failed: %d", recOv.Code)
+	}
+	bodyStr := recOv.Body.String()
+	for _, secret := range []string{secretPro, secretUltra, "csec-test"} {
+		if bytes.Contains(recOv.Body.Bytes(), []byte(secret)) {
+			t.Fatalf("GET /overview leaked secret %q: %s", secret, bodyStr)
+		}
+	}
+	var ov struct {
+		Accounts         []accountView    `json:"accounts"`
+		DefaultAccountID string           `json:"default_account_id"`
+		Usage            *colab.UsageInfo `json:"usage"`
+	}
+	if err := json.Unmarshal(recOv.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if len(ov.Accounts) != 2 || ov.DefaultAccountID != accPro.ID || ov.Usage == nil || ov.Usage.Balance != 2198.5 || ov.Usage.HourlyRate != 2.5 {
+		t.Fatalf("unexpected overview multi-account state: %+v usage=%+v", ov, ov.Usage)
+	}
+
+	// Switch default to Ultra via POST /accounts/update
+	updReq := httptest.NewRequest(http.MethodPost, "/accounts/update", bytes.NewBufferString(`{"id":"`+accUltra.ID+`","label":"Ultra 20x","tier":"Ultra","set_default":true}`))
+	recUpd := httptest.NewRecorder()
+	hp.ServeHTTP(recUpd, updReq)
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("POST /accounts/update failed: %d %s", recUpd.Code, recUpd.Body.String())
+	}
+
+	// Simulate an active running instance on Ultra -> DELETE must reject with 409 Conflict
+	p.mu.Lock()
+	p.instances["inst-ultra"] = &runningInstance{id: "inst-ultra", accountID: accUltra.ID, state: "ready"}
+	p.mu.Unlock()
+	recDelBusy := httptest.NewRecorder()
+	hp.ServeHTTP(recDelBusy, httptest.NewRequest(http.MethodDelete, "/accounts?id="+accUltra.ID, nil))
+	if recDelBusy.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict deleting busy account, got %d %s", recDelBusy.Code, recDelBusy.Body.String())
+	}
+
+	// Remove simulated instance, then DELETE succeeds
+	p.mu.Lock()
+	delete(p.instances, "inst-ultra")
+	p.mu.Unlock()
+	recDelOK := httptest.NewRecorder()
+	hp.ServeHTTP(recDelOK, httptest.NewRequest(http.MethodDelete, "/accounts?id="+accUltra.ID, nil))
+	if recDelOK.Code != http.StatusOK {
+		t.Fatalf("DELETE /accounts failed: %d %s", recDelOK.Code, recDelOK.Body.String())
+	}
+	if p.accounts.Count() != 1 {
+		t.Fatalf("expected 1 account remaining, got %d", p.accounts.Count())
+	}
+}

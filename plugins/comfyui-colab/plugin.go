@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -28,6 +29,9 @@ type runningInstance struct {
 	mu             sync.Mutex
 	id             string
 	sessionName    string
+	accountID      string
+	accountLabel   string
+	accountEmail   string
 	state          string
 	profile        string
 	version        string
@@ -56,6 +60,8 @@ type Plugin struct {
 	opts       Options
 	host       plugin.HostContext
 	colabCli   *colab.Client
+	accounts   *colab.AccountStore
+	oauth      *colab.OAuthFlowManager
 	ledger     *colab.LedgerStore
 	driveCache *colab.DriveCacheStore
 	models     *comfyui.ModelCatalogStore
@@ -84,6 +90,8 @@ func Factory(id string, raw map[string]any) (plugin.ScenarioPlugin, error) {
 			SSHIdentityKey:  opts.SSHIdentityKey,
 			SessionName:     opts.SessionName,
 		}),
+		accounts:   colab.NewAccountStore(),
+		oauth:      colab.NewOAuthFlowManager(),
 		ledger:     colab.NewLedgerStore(),
 		driveCache: colab.NewDriveCacheStore(),
 		models:     comfyui.NewModelCatalogStore(),
@@ -97,14 +105,17 @@ func (p *Plugin) Manifest() plugin.PluginManifest {
 		Name:        "ComfyUI × Colab",
 		Type:        PluginType,
 		Version:     protocol.ServerVersion,
-		Description: "一站式 Google Colab 算力部署 ComfyUI 场景插件（全档位 GPU/TPU/CPU 参数可选、余额账本、Drive 整合包、多模型勾选、多实例并发与断网加密抢救）",
-		Tags:        []string{"Colab GPU/TPU", "ComfyUI", "Drive 整合包", "加密抢救", "多实例"},
+		Description: "一站式 Google Colab 算力部署 ComfyUI 场景插件（多账号并发隔离账号池、全档位 GPU/TPU/CPU 参数可选、余额账本、Drive 整合包、多模型勾选、多实例并发与断网加密抢救）",
+		Tags:        []string{"Colab 多账号", "Colab GPU/TPU", "ComfyUI", "Drive 整合包", "加密抢救", "多实例"},
 		Actions:     []string{"generate", "run-workflow", "usage", "rescue", "drive-scan", "build-assets"},
 	}
 }
 
 func (p *Plugin) Init(_ context.Context, host plugin.HostContext) error {
 	p.host = host
+	if err := p.accounts.SetDir(host.DataDir); err != nil {
+		return err
+	}
 	if err := p.ledger.SetDir(host.DataDir); err != nil {
 		return err
 	}
@@ -165,6 +176,7 @@ func (p *Plugin) sortedInstancesLocked() []*runningInstance {
 func (p *Plugin) toInstanceSummary(inst *runningInstance) protocol.InstanceSummary {
 	inst.mu.Lock()
 	id := inst.id
+	accLabel := inst.accountLabel
 	st := inst.state
 	prof := inst.profile
 	ver := inst.version
@@ -195,6 +207,9 @@ func (p *Plugin) toInstanceSummary(inst *runningInstance) protocol.InstanceSumma
 	}
 
 	tags := []string{}
+	if accLabel != "" {
+		tags = append(tags, accLabel)
+	}
 	if hw != "" {
 		tags = append(tags, hw)
 	}
@@ -236,6 +251,9 @@ func (p *Plugin) toInstanceSummary(inst *runningInstance) protocol.InstanceSumma
 type richInstanceView struct {
 	ID                 string   `json:"id"`
 	SessionName        string   `json:"session_name"`
+	AccountID          string   `json:"account_id,omitempty"`
+	AccountLabel       string   `json:"account_label,omitempty"`
+	AccountEmail       string   `json:"account_email,omitempty"`
 	State              string   `json:"state"`
 	Profile            string   `json:"profile"`
 	Version            string   `json:"version,omitempty"`
@@ -282,6 +300,9 @@ func (p *Plugin) richInstances() []richInstanceView {
 		out = append(out, richInstanceView{
 			ID:                 inst.id,
 			SessionName:        inst.sessionName,
+			AccountID:          inst.accountID,
+			AccountLabel:       inst.accountLabel,
+			AccountEmail:       inst.accountEmail,
 			State:              inst.state,
 			Profile:            inst.profile,
 			Version:            inst.version,
@@ -329,13 +350,159 @@ func (p *Plugin) resolveProfile(name string) (string, comfyui.ProfileOptions, er
 	return target, prof, nil
 }
 
-func (p *Plugin) refreshUsage(ctx context.Context) (colab.UsageInfo, error) {
-	info, err := p.colabCli.Usage(ctx)
+type accountView struct {
+	colab.AccountMeta
+	ActiveInstances int `json:"active_instances"`
+}
+
+func (p *Plugin) accountViews() []accountView {
+	metas := p.accounts.List()
+	counts := map[string]int{}
+	p.mu.Lock()
+	for _, inst := range p.instances {
+		inst.mu.Lock()
+		if inst.state != protocol.StateStopped && inst.accountID != "" {
+			counts[inst.accountID]++
+		}
+		inst.mu.Unlock()
+	}
+	p.mu.Unlock()
+
+	views := make([]accountView, 0, len(metas))
+	for _, m := range metas {
+		views = append(views, accountView{
+			AccountMeta:     m,
+			ActiveInstances: counts[m.ID],
+		})
+	}
+	return views
+}
+
+func (p *Plugin) activeInstancesForAccount(accountID string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, inst := range p.instances {
+		inst.mu.Lock()
+		if inst.state != protocol.StateStopped && inst.accountID == accountID {
+			n++
+		}
+		inst.mu.Unlock()
+	}
+	return n
+}
+
+func (p *Plugin) overviewUsage() *colab.UsageInfo {
+	if p.accounts.Count() == 0 {
+		return p.ledger.LastUsage()
+	}
+	totBal, hasBal, totRate, hasRate := p.accounts.AggregateUsage()
+	if !hasBal && !hasRate {
+		return p.ledger.LastUsage()
+	}
+	activeTotal := 0
+	latestChecked := ""
+	for _, a := range p.accounts.List() {
+		if a.LastUsage != nil {
+			activeTotal += a.LastUsage.ActiveCount
+			if a.LastUsage.CheckedAt > latestChecked {
+				latestChecked = a.LastUsage.CheckedAt
+			}
+		}
+	}
+	return &colab.UsageInfo{
+		Balance:     totBal,
+		HasBalance:  hasBal,
+		HourlyRate:  totRate,
+		HasRate:     hasRate,
+		ActiveCount: activeTotal,
+		CheckedAt:   latestChecked,
+	}
+}
+
+func (p *Plugin) resolveColabClient(accountID string) (*colab.Client, colab.AccountMeta, bool, error) {
+	reqID := strings.TrimSpace(accountID)
+	if strings.EqualFold(reqID, "system") {
+		return p.colabCli, colab.AccountMeta{ID: "system", Label: "系统默认 CLI"}, false, nil
+	}
+	if reqID == "" && p.accounts.Count() == 0 {
+		return p.colabCli, colab.AccountMeta{ID: "system", Label: "系统默认 CLI"}, false, nil
+	}
+	meta, rt, err := p.accounts.ResolveRuntime(reqID)
 	if err != nil {
-		return info, err
+		return nil, colab.AccountMeta{}, false, err
+	}
+	return p.colabCli.WithIsolatedADC(rt.CredentialsPath, rt.SessionsPath), meta, true, nil
+}
+
+func (p *Plugin) refreshAccountUsage(ctx context.Context, accountID string) (colab.UsageInfo, error) {
+	cli, meta, isPool, err := p.resolveColabClient(accountID)
+	if err != nil {
+		return colab.UsageInfo{}, err
+	}
+	info, uErr := cli.Usage(ctx)
+	if isPool {
+		if uErr != nil {
+			_ = p.accounts.SaveUsage(meta.ID, info, uErr.Error())
+			return info, uErr
+		}
+		_ = p.accounts.SaveUsage(meta.ID, info, "")
+		if agg := p.overviewUsage(); agg != nil {
+			p.ledger.SaveUsage(*agg)
+		}
+		return info, nil
+	}
+	if uErr != nil {
+		return info, uErr
 	}
 	p.ledger.SaveUsage(info)
 	return info, nil
+}
+
+func (p *Plugin) refreshAllUsage(ctx context.Context) (colab.UsageInfo, map[string]string, error) {
+	metas := p.accounts.List()
+	if len(metas) == 0 {
+		info, err := p.refreshAccountUsage(ctx, "system")
+		return info, nil, err
+	}
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	errs := map[string]string{}
+	successes := 0
+	for _, m := range metas {
+		meta := m
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			aCtx, cancel := context.WithTimeout(ctx, protocol.ShortControlTimeout)
+			defer cancel()
+			_, err := p.refreshAccountUsage(aCtx, meta.ID)
+			errMu.Lock()
+			if err != nil {
+				errs[meta.ID] = err.Error()
+			} else {
+				successes++
+			}
+			errMu.Unlock()
+		}()
+	}
+	wg.Wait()
+	var agg colab.UsageInfo
+	if u := p.overviewUsage(); u != nil {
+		agg = *u
+		p.ledger.SaveUsage(agg)
+	}
+	if successes == 0 && len(errs) > 0 {
+		for _, msg := range errs {
+			return agg, errs, fmt.Errorf("全部账号刷新失败：%s", msg)
+		}
+	}
+	return agg, errs, nil
+}
+
+func (p *Plugin) refreshUsage(ctx context.Context) (colab.UsageInfo, error) {
+	info, _, err := p.refreshAllUsage(ctx)
+	return info, err
 }
 
 func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol.InstanceSummary, error) {
@@ -358,12 +525,18 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 	hw = spec.ID
 	highMem := params.HighMem && spec.SupportsHighMem
 
+	_, accMeta, _, err := p.resolveColabClient(params.AccountID)
+	if err != nil {
+		return protocol.InstanceSummary{}, err
+	}
+
 	p.mu.Lock()
 	instID := strings.TrimSpace(req.InstanceID)
 	if instID == "" {
 		for _, existing := range p.sortedInstancesLocked() {
 			existing.mu.Lock()
 			same := (existing.state == protocol.StateReady || existing.state == protocol.StateStarting) &&
+				existing.accountID == accMeta.ID &&
 				existing.profile == profName && strings.EqualFold(existing.hardware, hw) && existing.highMem == highMem
 			existing.mu.Unlock()
 			if same {
@@ -439,6 +612,9 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 	inst = &runningInstance{
 		id:             instID,
 		sessionName:    sessionName,
+		accountID:      accMeta.ID,
+		accountLabel:   accMeta.Label,
+		accountEmail:   accMeta.Email,
 		state:          protocol.StateStarting,
 		profile:        profName,
 		version:        strings.TrimSpace(params.Version),
@@ -480,7 +656,7 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 		p.mu.Lock()
 		delete(p.instances, instID)
 		p.mu.Unlock()
-		p.ledger.RecordFailed(instID, actualSess, profName, hw, bootErr.Error())
+		p.ledger.RecordFailedWithAccount(instID, actualSess, accMeta.ID, accMeta.Label, accMeta.Email, profName, hw, bootErr.Error())
 		p.notifyChanged()
 		return protocol.InstanceSummary{}, bootErr
 	}
@@ -488,6 +664,9 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 	p.ledger.RecordStarted(colab.LedgerRecord{
 		InstanceID:     instID,
 		SessionName:    actualSess,
+		AccountID:      accMeta.ID,
+		AccountLabel:   accMeta.Label,
+		AccountEmail:   accMeta.Email,
 		Profile:        profName,
 		Hardware:       hw,
 		HighMem:        highMem,
@@ -511,16 +690,21 @@ func (p *Plugin) bootInstance(
 	bootCtx, cancel := context.WithTimeout(ctx, protocol.BootstrapTimeout)
 	defer cancel()
 
+	instCli, accMeta, _, err := p.resolveColabClient(inst.accountID)
+	if err != nil {
+		return "", nil, 0, err
+	}
+
 	var startBal *float64
-	uCtx, uCancel := context.WithTimeout(bootCtx, 6*time.Second)
-	if info, uErr := p.refreshUsage(uCtx); uErr == nil && info.HasBalance {
+	uCtx, uCancel := context.WithTimeout(bootCtx, 8*time.Second)
+	if info, uErr := p.refreshAccountUsage(uCtx, inst.accountID); uErr == nil && info.HasBalance {
 		val := info.Balance
 		startBal = &val
 	}
 	uCancel()
 
-	p.emitLog(inst.id, "[colab]", fmt.Sprintf("provisioning %s (high_mem=%v, profile=%s) at %s", inst.hardware, inst.highMem, profName, inst.localURL))
-	session, hwSpec, err := p.colabCli.Provision(bootCtx, inst.sessionName, inst.hardware, inst.highMem, func(prefix, line string) {
+	p.emitLog(inst.id, "[colab]", fmt.Sprintf("provisioning %s (account=%s, high_mem=%v, profile=%s) at %s", inst.hardware, accMeta.Label, inst.highMem, profName, inst.localURL))
+	session, hwSpec, err := instCli.Provision(bootCtx, inst.sessionName, inst.hardware, inst.highMem, func(prefix, line string) {
 		p.emitLog(inst.id, prefix, line)
 	})
 	if err != nil {
@@ -533,7 +717,7 @@ func (p *Plugin) bootInstance(
 			p.stopTunnel(inst)
 			sCtx, sCancel := context.WithTimeout(context.Background(), protocol.ShortControlTimeout)
 			defer sCancel()
-			_ = p.colabCli.Stop(sCtx, session)
+			_ = instCli.Stop(sCtx, session)
 		}
 	}()
 
@@ -562,7 +746,7 @@ func (p *Plugin) bootInstance(
 		"remote_idle_seconds":  p.opts.RemoteIdleSeconds,
 		"remote_grace_seconds": p.opts.RemoteGraceSeconds,
 		"hard_max_seconds":     p.opts.HardMaxSeconds,
-		"watchdog_code":        p.colabCli.WatchdogScript(),
+		"watchdog_code":        instCli.WatchdogScript(),
 	}
 	if uiWFs := comfyui.LoadUIWorkflowsFromDir(p.host.WorkflowsDir, activeCkpt); len(uiWFs) > 0 {
 		bootCfg["ui_workflows"] = uiWFs
@@ -579,7 +763,7 @@ func (p *Plugin) bootInstance(
 		return session, startBal, 0, err
 	}
 
-	if err := p.colabCli.Upload(bootCtx, session, []colab.UploadItem{
+	if err := instCli.Upload(bootCtx, session, []colab.UploadItem{
 		{RemotePath: "/tmp/gateway_boot.json", Content: string(rawCfg)},
 	}); err != nil {
 		return session, startBal, 0, err
@@ -590,13 +774,13 @@ func (p *Plugin) bootInstance(
 		envMap["HF_TOKEN"] = hf
 		p.emitLog(inst.id, "[boot]", fmt.Sprintf("HuggingFace token ready (source=%s)", hfSrc))
 	}
-	if _, err := p.colabCli.Exec(bootCtx, session, comfyui.BootstrapScript(), 600, envMap, "[bootstrap]", func(prefix, line string) {
+	if _, err := instCli.Exec(bootCtx, session, comfyui.BootstrapScript(), 600, envMap, "[bootstrap]", func(prefix, line string) {
 		p.emitLog(inst.id, prefix, line)
 	}); err != nil {
 		return session, startBal, 0, err
 	}
 
-	spec := p.colabCli.BuildTunnelSpec(session, inst.localURL, p.opts.RemotePort)
+	spec := instCli.BuildTunnelSpec(session, inst.localURL, p.opts.RemotePort)
 	p.startTunnel(inst, spec)
 
 	client := comfyui.NewClient(spec.LocalURL)
@@ -605,12 +789,12 @@ func (p *Plugin) bootInstance(
 		if client.Healthy(bootCtx) {
 			cleanupOnFail = false
 			rate := hwSpec.EstCUPerHour
-			rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if info, uErr := p.refreshUsage(rCtx); uErr == nil && info.HasRate && info.HourlyRate > 0 {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 6*time.Second)
+			if info, uErr := p.refreshAccountUsage(rCtx, inst.accountID); uErr == nil && info.HasRate && info.HourlyRate > 0 {
 				rate = info.HourlyRate
 			}
 			rCancel()
-			p.emitLog(inst.id, "[ready]", fmt.Sprintf("ComfyUI ready at %s (%s · %s)", spec.LocalURL, hwSpec.DisplayName, hwSpec.VRAM))
+			p.emitLog(inst.id, "[ready]", fmt.Sprintf("ComfyUI ready at %s (%s · %s · %s)", spec.LocalURL, accMeta.Label, hwSpec.DisplayName, hwSpec.VRAM))
 			return session, startBal, rate, nil
 		}
 		select {
@@ -652,6 +836,7 @@ func (p *Plugin) stopOneInstance(ctx context.Context, inst *runningInstance, rea
 		return nil
 	}
 	inst.state = protocol.StateStopping
+	accountID := inst.accountID
 	sessionName := inst.sessionName
 	startedAt := inst.startedAt
 	startBal := inst.startBalance
@@ -668,14 +853,18 @@ func (p *Plugin) stopOneInstance(ctx context.Context, inst *runningInstance, rea
 
 	p.stopTunnel(inst)
 
+	instCli, _, _, rErr := p.resolveColabClient(accountID)
+	if rErr != nil || instCli == nil {
+		instCli = p.colabCli
+	}
 	stopCtx, cancel := context.WithTimeout(ctx, protocol.ShortControlTimeout)
-	stopErr := p.colabCli.Stop(stopCtx, sessionName)
+	stopErr := instCli.Stop(stopCtx, sessionName)
 	cancel()
 
 	var endBal *float64
 	var actualCost *float64
-	uCtx, uCancel := context.WithTimeout(context.Background(), 6*time.Second)
-	if info, uErr := p.refreshUsage(uCtx); uErr == nil && info.HasBalance {
+	uCtx, uCancel := context.WithTimeout(context.Background(), 8*time.Second)
+	if info, uErr := p.refreshAccountUsage(uCtx, accountID); uErr == nil && info.HasBalance {
 		val := info.Balance
 		endBal = &val
 		if startBal != nil {
@@ -781,6 +970,7 @@ func (p *Plugin) runGenerateAction(ctx context.Context, action string, req proto
 	localURL := inst.localURL
 	profName := inst.profile
 	sessionName := inst.sessionName
+	instAccountID := inst.accountID
 	inst.mu.Unlock()
 	defer func() {
 		inst.mu.Lock()
@@ -843,8 +1033,12 @@ func (p *Plugin) runGenerateAction(ctx context.Context, action string, req proto
 		if !gp.KeepRemoteCopy {
 			remoteRel := path.Clean(path.Join(f.Subfolder, f.Filename))
 			if !strings.HasPrefix(remoteRel, "..") {
+				rmCli, _, _, rErr := p.resolveColabClient(instAccountID)
+				if rErr != nil || rmCli == nil {
+					rmCli = p.colabCli
+				}
 				rmCtx, rmCancel := context.WithTimeout(context.Background(), protocol.ShortControlTimeout)
-				_ = p.colabCli.DeleteRemoteFile(rmCtx, sessionName, "/content/ComfyUI/output/"+remoteRel)
+				_ = rmCli.DeleteRemoteFile(rmCtx, sessionName, "/content/ComfyUI/output/"+remoteRel)
 				rmCancel()
 			}
 		}
@@ -898,7 +1092,11 @@ func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (str
 	if hw == "" {
 		hw = "CPU"
 	}
-	session, _, err := p.colabCli.Provision(buildCtx, p.opts.SessionName+"-build", hw, req.HighMem, func(prefix, line string) {
+	buildCli, _, _, err := p.resolveColabClient(req.AccountID)
+	if err != nil {
+		return "", err
+	}
+	session, _, err := buildCli.Provision(buildCtx, p.opts.SessionName+"-build", hw, req.HighMem, func(prefix, line string) {
 		p.emitLog("build", prefix, line)
 	})
 	if err != nil {
@@ -907,10 +1105,10 @@ func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (str
 	defer func() {
 		sCtx, sCancel := context.WithTimeout(context.Background(), protocol.ShortControlTimeout)
 		defer sCancel()
-		_ = p.colabCli.Stop(sCtx, session)
+		_ = buildCli.Stop(sCtx, session)
 	}()
 
-	if err := p.colabCli.Upload(buildCtx, session, []colab.UploadItem{
+	if err := buildCli.Upload(buildCtx, session, []colab.UploadItem{
 		{RemotePath: "/tmp/build_assets_cfg.json", Content: string(rawCfg)},
 		{RemotePath: "/tmp/build_assets_runner.py", Content: comfyui.BuildAssetsScript()},
 	}); err != nil {
@@ -920,7 +1118,7 @@ func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (str
 	if hf, _ := p.creds.ResolveHFToken(); hf != "" {
 		buildEnv["HF_TOKEN"] = hf
 	}
-	return p.colabCli.Exec(buildCtx, session, comfyui.BuildAssetsScript(), int(protocol.BuildAssetsTimeout.Seconds()), buildEnv, "[build-assets]", func(prefix, line string) {
+	return buildCli.Exec(buildCtx, session, comfyui.BuildAssetsScript(), int(protocol.BuildAssetsTimeout.Seconds()), buildEnv, "[build-assets]", func(prefix, line string) {
 		p.emitLog("build", prefix, line)
 	})
 }
@@ -1090,21 +1288,244 @@ func (p *Plugin) HTTPHandler() http.Handler {
 		}
 		sort.Strings(profs)
 		recs, sum := p.ledger.List()
+		defAccID := ""
+		if def, ok := p.accounts.Default(); ok {
+			defAccID = def.ID
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"plugin_id":        p.id,
-			"default_hardware": p.opts.DefaultHardware,
-			"default_profile":  p.opts.DefaultProfile,
-			"profiles":         profs,
-			"hardware_catalog": colab.HardwareCatalog(),
-			"drive_root":       p.opts.DriveRoot,
-			"usage":            p.ledger.LastUsage(),
-			"instances":        p.richInstances(),
-			"records":          recs,
-			"ledger_summary":   sum,
-			"models":           p.models.List(),
-			"credentials":      p.creds.Status(),
-			"drive_cache":      p.driveCache.Load(),
-			"outputs":          comfyui.ListRecentOutputs(p.host.OutputDir, 40),
+			"plugin_id":          p.id,
+			"default_hardware":   p.opts.DefaultHardware,
+			"default_profile":    p.opts.DefaultProfile,
+			"profiles":           profs,
+			"hardware_catalog":   colab.HardwareCatalog(),
+			"drive_root":         p.opts.DriveRoot,
+			"accounts":           p.accountViews(),
+			"default_account_id": defAccID,
+			"usage":              p.overviewUsage(),
+			"instances":          p.richInstances(),
+			"records":            recs,
+			"ledger_summary":     sum,
+			"models":             p.models.List(),
+			"credentials":        p.creds.Status(),
+			"drive_cache":        p.driveCache.Load(),
+			"outputs":            comfyui.ListRecentOutputs(p.host.OutputDir, 40),
+		})
+	})
+	mux.HandleFunc("/accounts", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			defID := ""
+			if def, ok := p.accounts.Default(); ok {
+				defID = def.ID
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"accounts":           p.accountViews(),
+				"default_account_id": defID,
+				"usage":              p.overviewUsage(),
+			})
+		case http.MethodDelete:
+			id := strings.TrimSpace(r.URL.Query().Get("id"))
+			if id == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": "缺少账号 id 参数"})
+				return
+			}
+			if active := p.activeInstancesForAccount(id); active > 0 {
+				writeJSON(w, http.StatusConflict, map[string]string{"message": fmt.Sprintf("该账号当前仍有 %d 个运行中的 Colab 实例，请先退卡停机后再移除", active)})
+				return
+			}
+			if err := p.accounts.Delete(id); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			defID := ""
+			if def, ok := p.accounts.Default(); ok {
+				defID = def.ID
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"deleted":            id,
+				"accounts":           p.accountViews(),
+				"default_account_id": defID,
+				"usage":              p.overviewUsage(),
+			})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or DELETE"})
+		}
+	})
+	mux.HandleFunc("/accounts/oauth/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		res, err := p.oauth.StartFlow(r.Context(), p.opts.ColabBin)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("/accounts/oauth/complete", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		var body struct {
+			FlowID string `json:"flow_id"`
+			Code   string `json:"code"`
+			Label  string `json:"label"`
+			Tier   string `json:"tier"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		creds, email, err := p.oauth.ExchangeCode(r.Context(), body.FlowID, body.Code)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		meta, updated, err := p.accounts.UpsertAuthorizedUser(creds, colab.AccountMeta{
+			Label:  body.Label,
+			Email:  email,
+			Tier:   body.Tier,
+			Source: "oauth_web",
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+			return
+		}
+		// Probe balance immediately via isolated ADC subprocess (best-effort)
+		pCtx, pCancel := context.WithTimeout(r.Context(), 12*time.Second)
+		_, _ = p.refreshAccountUsage(pCtx, meta.ID)
+		pCancel()
+		if latest, ok := p.accounts.Get(meta.ID); ok {
+			meta = latest
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"account":  meta,
+			"updated":  updated,
+			"accounts": p.accountViews(),
+			"usage":    p.overviewUsage(),
+		})
+	})
+	mux.HandleFunc("/accounts/import-system", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		var body struct {
+			Label string `json:"label"`
+			Tier  string `json:"tier"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		creds, err := colab.ReadSystemKeyringCredentials(r.Context(), p.opts.ColabBin)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		// Resolve verified email read-only before upserting so duplicate imports merge cleanly.
+		email := ""
+		if tmpDir, tErr := os.MkdirTemp("", "cp-import-probe-*"); tErr == nil {
+			defer os.RemoveAll(tmpDir)
+			tmpCred := filepath.Join(tmpDir, "credentials.json")
+			tmpSess := filepath.Join(tmpDir, "sessions.json")
+			if raw, mErr := json.Marshal(creds); mErr == nil && os.WriteFile(tmpCred, raw, 0o600) == nil {
+				wCtx, wCancel := context.WithTimeout(r.Context(), 12*time.Second)
+				if who, wErr := p.colabCli.WithIsolatedADC(tmpCred, tmpSess).WhoAmI(wCtx); wErr == nil && who.Email != "" {
+					email = who.Email
+				}
+				wCancel()
+			}
+		}
+
+		meta, updated, err := p.accounts.UpsertAuthorizedUser(creds, colab.AccountMeta{
+			Label:  body.Label,
+			Email:  email,
+			Tier:   body.Tier,
+			Source: "system_import",
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+			return
+		}
+		uCtx, uCancel := context.WithTimeout(r.Context(), 12*time.Second)
+		_, _ = p.refreshAccountUsage(uCtx, meta.ID)
+		uCancel()
+		if latest, ok := p.accounts.Get(meta.ID); ok {
+			meta = latest
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"account":  meta,
+			"updated":  updated,
+			"accounts": p.accountViews(),
+			"usage":    p.overviewUsage(),
+		})
+	})
+	mux.HandleFunc("/accounts/update", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		var body struct {
+			ID         string `json:"id"`
+			Label      string `json:"label"`
+			Tier       string `json:"tier"`
+			SetDefault bool   `json:"set_default"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		meta, err := p.accounts.UpdateMeta(body.ID, body.Label, body.Tier, body.SetDefault)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		defID := ""
+		if def, ok := p.accounts.Default(); ok {
+			defID = def.ID
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"account":            meta,
+			"accounts":           p.accountViews(),
+			"default_account_id": defID,
+		})
+	})
+	mux.HandleFunc("/accounts/refresh", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+			return
+		}
+		var body struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if id := strings.TrimSpace(body.ID); id != "" {
+			uCtx, cancel := context.WithTimeout(r.Context(), protocol.ShortControlTimeout)
+			defer cancel()
+			info, err := p.refreshAccountUsage(uCtx, id)
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"usage":    info,
+				"accounts": p.accountViews(),
+				"summary":  p.overviewUsage(),
+			})
+			return
+		}
+		uCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		agg, errs, err := p.refreshAllUsage(uCtx)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"usage":    agg,
+			"accounts": p.accountViews(),
+			"errors":   errs,
 		})
 	})
 	mux.HandleFunc("/credentials", func(w http.ResponseWriter, r *http.Request) {
@@ -1137,9 +1558,24 @@ func (p *Plugin) HTTPHandler() http.Handler {
 		}
 	})
 	mux.HandleFunc("/usage/refresh", func(w http.ResponseWriter, r *http.Request) {
-		uCtx, cancel := context.WithTimeout(r.Context(), protocol.ShortControlTimeout)
+		var body struct {
+			AccountID string `json:"account_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if id := strings.TrimSpace(body.AccountID); id != "" {
+			uCtx, cancel := context.WithTimeout(r.Context(), protocol.ShortControlTimeout)
+			defer cancel()
+			info, err := p.refreshAccountUsage(uCtx, id)
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, info)
+			return
+		}
+		uCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
-		info, err := p.refreshUsage(uCtx)
+		info, _, err := p.refreshAllUsage(uCtx)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
 			return
@@ -1209,6 +1645,7 @@ func (p *Plugin) HTTPHandler() http.Handler {
 		}
 		var body struct {
 			InstanceID     string   `json:"instance_id,omitempty"`
+			AccountID      string   `json:"account_id,omitempty"`
 			Profile        string   `json:"profile,omitempty"`
 			Version        string   `json:"version,omitempty"`
 			Hardware       string   `json:"hardware,omitempty"`
@@ -1219,6 +1656,7 @@ func (p *Plugin) HTTPHandler() http.Handler {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		rawParams, _ := json.Marshal(StartParams{
+			AccountID:      body.AccountID,
 			Profile:        body.Profile,
 			Version:        body.Version,
 			Hardware:       body.Hardware,
