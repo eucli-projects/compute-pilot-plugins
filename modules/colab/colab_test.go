@@ -9,11 +9,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"compute-pilot-plugins/internal/rescue"
 )
 
 func TestHardwareCatalogCompleteAndVerified(t *testing.T) {
@@ -409,5 +412,203 @@ func TestOAuthFlowManagerPKCEStartAndExchange(t *testing.T) {
 	// Replaying consumed flowID must fail
 	if _, _, err := mgr.ExchangeCode(context.Background(), started.FlowID, "good-auth-code"); err == nil {
 		t.Fatalf("expected consumed flowID to reject replay")
+	}
+}
+
+func TestDriveConfigStoreImportManualSSHKeyAndZeroSecretLeak(t *testing.T) {
+	dir := t.TempDir()
+	confPath := filepath.Join(dir, "sample_rclone.conf")
+	origConf := `[my_drive]
+type = drive
+client_id = cid-secret-123456789
+client_secret = csec-ultra-secret-value
+token = {"access_token":"at","refresh_token":"1//rt-super-secret-token"}
+
+[my_drive_crypt]
+type = crypt
+remote = my_drive:ComfyUI_Colab/rescue_vault
+password = enc-pass-value
+password2 = enc-salt-value
+`
+	if err := os.WriteFile(confPath, []byte(origConf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := filepath.Join(dir, "plugin_data")
+	store := NewDriveConfigStore()
+	if err := store.SetDir(dataDir); err != nil {
+		t.Fatalf("SetDir failed: %v", err)
+	}
+
+	res, err := store.ImportFromRcloneConfig(context.Background(), "nonexistent-rclone", confPath, "", "", "ComfyUI_Colab")
+	if err != nil {
+		t.Fatalf("ImportFromRcloneConfig failed: %v", err)
+	}
+	if res.SelectedDrive != "my_drive" || res.SelectedRescue != "my_drive_crypt" || !res.SSHKeyCreated {
+		t.Fatalf("unexpected import result: %+v", res)
+	}
+
+	// Verify rclone.conf was read-only (untouched)
+	afterConf, err := os.ReadFile(confPath)
+	if err != nil || string(afterConf) != origConf {
+		t.Fatalf("rclone.conf was unexpectedly modified")
+	}
+
+	// Reload from disk and verify masked Status never leaks raw secrets
+	reloaded := NewDriveConfigStore()
+	if err := reloaded.SetDir(dataDir); err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	st := reloaded.Status("ComfyUI_Colab", false, false, false)
+	stJSON, _ := json.Marshal(st)
+	stStr := string(stJSON)
+	for _, secret := range []string{"csec-ultra-secret-value", "1//rt-super-secret-token", "enc-pass-value", "enc-salt-value", "OPENSSH PRIVATE KEY"} {
+		if strings.Contains(stStr, secret) {
+			t.Fatalf("DriveConfigStatus leaked secret %q: %s", secret, stStr)
+		}
+	}
+	if !st.DriveConfigured || st.DriveSource != "plugin_data" || !st.RescueConfigured || st.RescueSource != "plugin_data" || !st.SSHKeyConfigured || st.SSHKeySource != "plugin_data" {
+		t.Fatalf("unexpected DriveConfigStatus: %+v", st)
+	}
+
+	// Verify pure-Go generated OpenSSH Ed25519 private key is accepted by real ssh-keygen (when installed)
+	keyPath, pubPath, ok := reloaded.PortableSSHKeyPaths()
+	if !ok {
+		t.Fatalf("expected portable SSH keypair to exist")
+	}
+	if sshKeygen, lookErr := exec.LookPath("ssh-keygen"); lookErr == nil {
+		out, kErr := exec.Command(sshKeygen, "-y", "-f", keyPath).CombinedOutput()
+		if kErr != nil {
+			t.Fatalf("ssh-keygen rejected generated Ed25519 private key: %v\n%s", kErr, string(out))
+		}
+		pubRaw, _ := os.ReadFile(pubPath)
+		derivedFields := strings.Fields(string(out))
+		savedFields := strings.Fields(string(pubRaw))
+		if len(derivedFields) < 2 || len(savedFields) < 2 || derivedFields[0] != savedFields[0] || derivedFields[1] != savedFields[1] {
+			t.Fatalf("derived public key mismatch:\nderived: %s\nsaved:   %s", string(out), string(pubRaw))
+		}
+	}
+
+	// Verify Client.WithSSHIdentity wires both private/public key and UserKnownHostsFile
+	baseCli := NewClient(ClientConfig{ColabBin: "colab", SSHBin: "ssh", SSHHost: "legacy-alias", SessionName: "comfy"})
+	portCli := baseCli.WithSSHIdentity(keyPath, pubPath)
+	spec := portCli.BuildTunnelSpec("comfy", "http://127.0.0.1:18188", 8188)
+	joined := strings.Join(spec.Args, " ")
+	if slices.Contains(spec.Args, "legacy-alias") {
+		t.Fatalf("WithSSHIdentity must bypass SSHHost alias: %v", spec.Args)
+	}
+	if !strings.Contains(joined, "IdentitiesOnly=yes") || !strings.Contains(joined, "UserKnownHostsFile=") || !strings.Contains(joined, filepath.ToSlash(pubPath)) {
+		t.Fatalf("unexpected portable SSH tunnel args: %s", joined)
+	}
+
+	// Manual update changes drive_root without dropping OAuth, then Clear removes drive_config.json
+	if err := reloaded.UpdateManual(DriveConfigManualUpdate{DriveRoot: "MyCustomRoot"}); err != nil {
+		t.Fatalf("UpdateManual drive_root failed: %v", err)
+	}
+	if reloaded.EffectiveDriveRoot("ComfyUI_Colab") != "MyCustomRoot" || reloaded.DriveOAuth() == nil {
+		t.Fatalf("UpdateManual broke existing DriveOAuth or failed to update DriveRoot")
+	}
+	if err := reloaded.Clear(); err != nil {
+		t.Fatalf("Clear failed: %v", err)
+	}
+	if reloaded.DriveOAuth() != nil || reloaded.RescueCrypt() != nil {
+		t.Fatalf("expected DriveOAuth and RescueCrypt nil after Clear")
+	}
+	// Portable SSH key stays intact after clearing Drive credentials
+	if _, _, stillOK := reloaded.PortableSSHKeyPaths(); !stillOK {
+		t.Fatalf("expected portable SSH keypair to remain intact after Clear")
+	}
+}
+
+func TestPureGoScanDriveAndPullEncryptedRescueWithOAuth(t *testing.T) {
+	rescueKey := rescue.DeriveRescueKeyB64("pw-demo", "salt-demo")
+	encBlob, err := rescue.EncryptPayload("2026-12-15/recovered_art.png", []byte("PNG-RESCUED-BYTES"), rescueKey)
+	if err != nil {
+		t.Fatalf("EncryptPayload failed: %v", err)
+	}
+
+	deletedIDs := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/oauth/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "ya29.mock-drive-token"})
+		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files":
+			q := r.URL.Query().Get("q")
+			items := []driveItem{}
+			switch {
+			case strings.Contains(q, "'root' in parents") && strings.Contains(q, "name = 'ComfyUI_Colab'"):
+				items = []driveItem{{ID: "dir_root", Name: "ComfyUI_Colab", MimeType: "application/vnd.google-apps.folder"}}
+			case strings.Contains(q, "'dir_root' in parents") && strings.Contains(q, "name = 'env'"):
+				items = []driveItem{{ID: "dir_env", Name: "env", MimeType: "application/vnd.google-apps.folder"}}
+			case strings.Contains(q, "'dir_env' in parents") && strings.Contains(q, "mimeType = 'application/vnd.google-apps.folder'"):
+				items = []driveItem{{ID: "dir_img", Name: "image", MimeType: "application/vnd.google-apps.folder"}}
+			case strings.Contains(q, "'dir_img' in parents") && strings.Contains(q, "mimeType != 'application/vnd.google-apps.folder'"):
+				items = []driveItem{
+					{ID: "f_latest", Name: "latest.json", Size: "40"},
+					{ID: "f_tar", Name: "comfy_2026-12-13.tar", Size: "1234567", ModifiedTime: "2026-12-13T10:00:00Z"},
+				}
+			case strings.Contains(q, "'dir_root' in parents") && strings.Contains(q, "name = 'rescue_vault'"):
+				items = []driveItem{{ID: "dir_vault", Name: "rescue_vault", MimeType: "application/vnd.google-apps.folder"}}
+			case strings.Contains(q, "'dir_vault' in parents") && strings.Contains(q, "name = 'rescue'"):
+				items = []driveItem{{ID: "dir_rescue", Name: "rescue", MimeType: "application/vnd.google-apps.folder"}}
+			case strings.Contains(q, "'dir_rescue' in parents") && strings.Contains(q, "mimeType = 'application/vnd.google-apps.folder'"):
+				if !deletedIDs["dir_stamp"] {
+					items = []driveItem{{ID: "dir_stamp", Name: "20261215_060000", MimeType: "application/vnd.google-apps.folder"}}
+				}
+			case strings.Contains(q, "'dir_stamp' in parents") && strings.Contains(q, "mimeType != 'application/vnd.google-apps.folder'"):
+				if !deletedIDs["f_cenc"] {
+					items = []driveItem{{ID: "f_cenc", Name: "abc123.cenc", Size: "128"}}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": items})
+		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/f_latest":
+			_, _ = w.Write([]byte(`{"latest":"comfy_2026-12-13.tar"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/f_cenc":
+			_, _ = w.Write(encBlob)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/drive/v3/files/"):
+			id := strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")
+			deletedIDs[id] = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origTok, origFiles := driveOAuthTokenURL, driveFilesBaseURL
+	driveOAuthTokenURL = srv.URL + "/oauth/token"
+	driveFilesBaseURL = srv.URL + "/drive/v3/files"
+	defer func() {
+		driveOAuthTokenURL = origTok
+		driveFilesBaseURL = origFiles
+	}()
+
+	oauth := &rescue.DriveOAuth{ClientID: "cid", ClientSecret: "csec", RefreshToken: "rt"}
+	snap, err := ScanGoogleDriveWithOAuth(context.Background(), oauth, "ComfyUI_Colab")
+	if err != nil {
+		t.Fatalf("ScanGoogleDriveWithOAuth failed: %v", err)
+	}
+	if len(snap.Profiles) != 1 || snap.Profiles[0].Profile != "image" || snap.Profiles[0].Latest != "comfy_2026-12-13.tar" || len(snap.Profiles[0].Bundles) != 1 || !snap.Profiles[0].Bundles[0].IsLatest {
+		t.Fatalf("unexpected DriveScanSnapshot: %+v", snap)
+	}
+
+	rescuedDir := filepath.Join(t.TempDir(), "rescued")
+	res, err := PullEncryptedRescueWithOAuth(context.Background(), oauth, &rescue.CryptInfo{
+		UnderlyingRemote: "drive",
+		RemotePath:       "ComfyUI_Colab/rescue_vault",
+		KeyB64:           rescueKey,
+	}, rescuedDir)
+	if err != nil {
+		t.Fatalf("PullEncryptedRescueWithOAuth failed: %v", err)
+	}
+	if res["pulled_count"] != 1 {
+		t.Fatalf("expected pulled_count=1, got %+v", res)
+	}
+	gotBytes, err := os.ReadFile(filepath.Join(rescuedDir, "2026-12-15", "recovered_art.png"))
+	if err != nil || string(gotBytes) != "PNG-RESCUED-BYTES" {
+		t.Fatalf("decrypted rescue output mismatch: bytes=%q err=%v", string(gotBytes), err)
+	}
+	if !deletedIDs["f_cenc"] || !deletedIDs["dir_stamp"] {
+		t.Fatalf("expected remote .cenc and empty timestamp subfolder deleted, got %+v", deletedIDs)
 	}
 }

@@ -96,6 +96,135 @@ func (s *DriveCacheStore) Load() *DriveScanSnapshot {
 	return &cp
 }
 
+var (
+	driveOAuthTokenURL = "https://oauth2.googleapis.com/token"
+	driveFilesBaseURL  = "https://www.googleapis.com/drive/v3/files"
+)
+
+// PullEncryptedRescueWithOAuth downloads, decrypts, and removes CGW1 AES-256-GCM
+// rescue files from Google Drive using pure Go Drive REST API v3 (zero rclone binary required).
+func PullEncryptedRescueWithOAuth(ctx context.Context, oauth *rescue.DriveOAuth, rescueInfo *rescue.CryptInfo, rescuedDir string) (map[string]any, error) {
+	if rescueInfo == nil || strings.TrimSpace(rescueInfo.RemotePath) == "" || strings.TrimSpace(rescueInfo.KeyB64) == "" {
+		return map[string]any{
+			"rescued_files": []string{},
+			"pulled_count":  0,
+			"target_dir":    rescuedDir,
+			"message":       "未配置加密抢救目录，暂无可拉取文件",
+		}, nil
+	}
+	if oauth == nil {
+		return nil, fmt.Errorf("未配置 Google Drive OAuth 凭证，请先在「模型与网盘 → Google Drive 整合包」中一键导入或手动配置")
+	}
+	if err := os.MkdirAll(rescuedDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	cli := &http.Client{Timeout: 60 * time.Second}
+	token, err := exchangeDriveToken(ctx, cli, oauth)
+	if err != nil {
+		return nil, err
+	}
+
+	rescueFolderPath := strings.Trim(rescueInfo.RemotePath, "/") + "/rescue"
+	rootID, err := driveResolveFolder(ctx, cli, token, rescueFolderPath)
+	if err != nil {
+		return nil, fmt.Errorf("定位云端加密抢救目录失败：%w", err)
+	}
+
+	pulledNow := 0
+	if rootID != "" {
+		if n, err := pullRescueFolderRecursive(ctx, cli, token, rootID, rescueInfo.KeyB64, rescuedDir, false); err != nil {
+			return nil, err
+		} else {
+			pulledNow = n
+		}
+	}
+
+	files := listLocalRescuedFiles(rescuedDir)
+	msg := fmt.Sprintf("加密抢救拉取完成（本次新解密 %d 个，本地共 %d 个文件）", pulledNow, len(files))
+	if pulledNow == 0 && len(files) == 0 {
+		msg = "云端加密抢救目录当前为空，无待恢复文件"
+	}
+	return map[string]any{
+		"rescued_files": files,
+		"pulled_count":  pulledNow,
+		"target_dir":    rescuedDir,
+		"message":       msg,
+	}, nil
+}
+
+func pullRescueFolderRecursive(
+	ctx context.Context,
+	cli *http.Client,
+	token, folderID, keyB64, rescuedDir string,
+	deleteIfEmpty bool,
+) (int, error) {
+	pulled := 0
+	files, err := driveListChildren(ctx, cli, token, folderID, false)
+	if err != nil {
+		return 0, err
+	}
+	remainingOther := 0
+	for _, f := range files {
+		if !strings.HasSuffix(strings.ToLower(f.Name), ".cenc") {
+			remainingOther++
+			continue
+		}
+		raw, dErr := driveDownloadBytes(ctx, cli, token, f.ID)
+		if dErr != nil {
+			return pulled, fmt.Errorf("下载加密抢救文件 %s 失败：%w", f.Name, dErr)
+		}
+		origName, plain, decErr := rescue.DecryptPayload(raw, keyB64)
+		if decErr != nil {
+			return pulled, fmt.Errorf("解密抢救文件 %s 失败：%w", f.Name, decErr)
+		}
+		safeRel := filepath.Clean(filepath.FromSlash(origName))
+		if strings.HasPrefix(safeRel, "..") || filepath.IsAbs(safeRel) || safeRel == "." {
+			safeRel = filepath.Base(safeRel)
+		}
+		dst := filepath.Join(rescuedDir, safeRel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return pulled, err
+		}
+		if err := atomicWriteFile(dst, plain, 0o644); err != nil {
+			return pulled, err
+		}
+		_ = driveDeleteFile(ctx, cli, token, f.ID)
+		pulled++
+	}
+
+	subfolders, err := driveListChildren(ctx, cli, token, folderID, true)
+	if err != nil {
+		return pulled, err
+	}
+	for _, sub := range subfolders {
+		n, sErr := pullRescueFolderRecursive(ctx, cli, token, sub.ID, keyB64, rescuedDir, true)
+		pulled += n
+		if sErr != nil {
+			return pulled, sErr
+		}
+	}
+
+	if deleteIfEmpty && remainingOther == 0 && len(subfolders) == 0 {
+		_ = driveDeleteFile(ctx, cli, token, folderID)
+	}
+	return pulled, nil
+}
+
+func listLocalRescuedFiles(rescuedDir string) []string {
+	files := []string{}
+	_ = filepath.WalkDir(rescuedDir, func(fpath string, d os.DirEntry, walkErr error) error {
+		if walkErr == nil && !d.IsDir() {
+			if rel, rErr := filepath.Rel(rescuedDir, fpath); rErr == nil {
+				files = append(files, filepath.ToSlash(rel))
+			}
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files
+}
+
 // PullEncryptedRescue moves CGW1 AES-256-GCM encrypted rescue files from Drive and decrypts them locally.
 func PullEncryptedRescue(ctx context.Context, rcloneBin, rcloneConf, rescueRemote, rescuedDir string) (map[string]any, error) {
 	if strings.TrimSpace(rescueRemote) == "" {
@@ -177,7 +306,19 @@ func ScanGoogleDrive(ctx context.Context, rcloneConf, driveRemote, driveRoot str
 		return DriveScanSnapshot{}, err
 	}
 	if oauth == nil {
-		return DriveScanSnapshot{}, fmt.Errorf("drive_remote or rclone_config not configured")
+		return DriveScanSnapshot{}, fmt.Errorf("未配置 Google Drive 凭证，请先在「模型与网盘 → Google Drive 整合包」中一键导入或手动配置")
+	}
+	return ScanGoogleDriveWithOAuth(ctx, oauth, driveRoot)
+}
+
+// ScanGoogleDriveWithOAuth inspects <drive_root>/env/* and <drive_root>/models/loras directly
+// via Google Drive REST API v3 using portable OAuth credentials (zero rclone binary required).
+func ScanGoogleDriveWithOAuth(ctx context.Context, oauth *rescue.DriveOAuth, driveRoot string) (DriveScanSnapshot, error) {
+	if !isCompleteDriveOAuth(oauth) {
+		return DriveScanSnapshot{}, fmt.Errorf("未配置 Google Drive 凭证，请先在「模型与网盘 → Google Drive 整合包」中一键导入或手动配置")
+	}
+	if strings.TrimSpace(driveRoot) == "" {
+		driveRoot = defaultPortableDriveRoot
 	}
 
 	cli := &http.Client{Timeout: 25 * time.Second}
@@ -272,7 +413,7 @@ func exchangeDriveToken(ctx context.Context, cli *http.Client, oauth *rescue.Dri
 		"refresh_token": {oauth.RefreshToken},
 		"grant_type":    {"refresh_token"},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, driveOAuthTokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", err
 	}
@@ -338,7 +479,7 @@ func driveQuery(ctx context.Context, cli *http.Client, token, q string, pageSize
 		"supportsAllDrives":         {"true"},
 		"includeItemsFromAllDrives": {"true"},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.googleapis.com/drive/v3/files?"+params.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, driveFilesBaseURL+"?"+params.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -361,17 +502,46 @@ func driveQuery(ctx context.Context, cli *http.Client, token, q string, pageSize
 	return parsed.Files, nil
 }
 
-func driveDownloadText(ctx context.Context, cli *http.Client, token, fileID string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.googleapis.com/drive/v3/files/"+url.PathEscape(fileID)+"?alt=media&supportsAllDrives=true", nil)
+func driveDownloadBytes(ctx context.Context, cli *http.Client, token, fileID string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, driveFilesBaseURL+"/"+url.PathEscape(fileID)+"?alt=media&supportsAllDrives=true", nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := cli.Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	return strings.TrimSpace(string(b)), err
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("drive download status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func driveDownloadText(ctx context.Context, cli *http.Client, token, fileID string) (string, error) {
+	b, err := driveDownloadBytes(ctx, cli, token, fileID)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+func driveDeleteFile(ctx context.Context, cli *http.Client, token, fileID string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, driveFilesBaseURL+"/"+url.PathEscape(fileID)+"?supportsAllDrives=true", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return fmt.Errorf("drive delete status %d", resp.StatusCode)
 }

@@ -89,6 +89,17 @@ func (c *Client) WithIsolatedADC(credentialsPath, sessionsPath string) *Client {
 	return NewClient(derived)
 }
 
+// WithSSHIdentity returns a derived client pinned to explicit SSH keypair files
+// (such as the plugin's portable Ed25519 keypair under DataDir/ssh/) and bypasses
+// any host ~/.ssh/config alias shortcuts so the keypair is always honored cleanly.
+func (c *Client) WithSSHIdentity(keyPath, pubPath string) *Client {
+	derived := c.cfg
+	derived.SSHIdentityKey = strings.TrimSpace(keyPath)
+	derived.SSHIdentityPub = strings.TrimSpace(pubPath)
+	derived.SSHHost = ""
+	return NewClient(derived)
+}
+
 func (c *Client) WatchdogScript() string {
 	return assets.WatchdogPy
 }
@@ -275,6 +286,7 @@ func (c *Client) BuildTunnelSpec(session, localURL string, remotePort int) Tunne
 		"-o", "BatchMode=yes",
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=" + os.DevNull,
 		"-o", "ServerAliveInterval=30",
 		"-o", "ServerAliveCountMax=3",
 		"-o", fmt.Sprintf("ConnectTimeout=%d", int(protocol.SSHConnectTimeout.Seconds())),

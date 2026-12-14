@@ -2,6 +2,7 @@ package rescue
 
 import (
 	"bufio"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -13,8 +14,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const wireMagic = "CGW1"
@@ -31,13 +34,42 @@ type CryptInfo struct {
 	KeyB64           string `json:"key_b64"`
 }
 
-func parseRcloneINI(confPath string) (map[string]map[string]string, error) {
+type RcloneDriveCandidate struct {
+	Name            string `json:"name"`
+	HasOAuth        bool   `json:"has_oauth"`
+	HasClientID     bool   `json:"has_client_id"`
+	HasClientSecret bool   `json:"has_client_secret"`
+	HasRefreshToken bool   `json:"has_refresh_token"`
+}
+
+type RcloneCryptCandidate struct {
+	Name             string `json:"name"`
+	UnderlyingRemote string `json:"underlying_remote"`
+	RemotePath       string `json:"remote_path"`
+	HasPassword      bool   `json:"has_password"`
+}
+
+type RcloneInspection struct {
+	ConfigPath string                 `json:"config_path"`
+	Drives     []RcloneDriveCandidate `json:"drives"`
+	Crypts     []RcloneCryptCandidate `json:"crypts"`
+}
+
+// DeriveRescueKeyB64 deterministically derives the 32-byte AES-256 CGW1 rescue key
+// from a password and optional salt using SHA-256.
+func DeriveRescueKeyB64(password, salt string) string {
+	sum := sha256.Sum256([]byte(password + ":" + salt))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func parseRcloneINIOrdered(confPath string) ([]string, map[string]map[string]string, error) {
 	f, err := os.Open(confPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 
+	var order []string
 	sections := make(map[string]map[string]string)
 	var current string
 	sc := bufio.NewScanner(f)
@@ -50,6 +82,7 @@ func parseRcloneINI(confPath string) (map[string]map[string]string, error) {
 			current = strings.TrimSpace(line[1 : len(line)-1])
 			if _, ok := sections[current]; !ok {
 				sections[current] = make(map[string]string)
+				order = append(order, current)
 			}
 			continue
 		}
@@ -63,9 +96,216 @@ func parseRcloneINI(confPath string) (map[string]map[string]string, error) {
 		sections[current][strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	if err := sc.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return sections, nil
+	return order, sections, nil
+}
+
+func parseRcloneINI(confPath string) (map[string]map[string]string, error) {
+	_, sections, err := parseRcloneINIOrdered(confPath)
+	return sections, err
+}
+
+func isRegularFile(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir()
+}
+
+// DiscoverRcloneConfigPath locates an existing rclone.conf read-only via standard
+// precedence: explicit path -> RCLONE_CONFIG env -> `rclone config file` ->
+// OS user config dir -> ~/.config/rclone/rclone.conf -> ~/.rclone.conf.
+func DiscoverRcloneConfigPath(ctx context.Context, rcloneBin, explicitPath string) (string, error) {
+	if p := strings.TrimSpace(explicitPath); p != "" {
+		if isRegularFile(p) {
+			return p, nil
+		}
+		return "", fmt.Errorf("指定的 rclone 配置文件不存在：%s", p)
+	}
+	if envPath := strings.TrimSpace(os.Getenv("RCLONE_CONFIG")); envPath != "" && isRegularFile(envPath) {
+		return envPath, nil
+	}
+	bin := strings.TrimSpace(rcloneBin)
+	if bin == "" {
+		bin = "rclone"
+	}
+	if _, lookErr := exec.LookPath(bin); lookErr == nil {
+		cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		out, err := exec.CommandContext(cCtx, bin, "config", "file").CombinedOutput()
+		cancel()
+		if err == nil {
+			lines := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
+			for i := len(lines) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(lines[i])
+				if cand != "" && isRegularFile(cand) {
+					return cand, nil
+				}
+			}
+		}
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		cand := filepath.Join(cfgDir, "rclone", "rclone.conf")
+		if isRegularFile(cand) {
+			return cand, nil
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, cand := range []string{
+			filepath.Join(home, ".config", "rclone", "rclone.conf"),
+			filepath.Join(home, ".rclone.conf"),
+		} {
+			if isRegularFile(cand) {
+				return cand, nil
+			}
+		}
+	}
+	return "", errors.New("未在本机发现可用的 rclone.conf 配置文件，请先确认已安装配置 rclone，或在弹窗中手动填入 OAuth 凭证")
+}
+
+// InspectRcloneConfig reads an rclone.conf read-only and summarizes discovered
+// Google Drive and Crypt remotes without exposing any raw credentials.
+func InspectRcloneConfig(confPath string) (RcloneInspection, error) {
+	order, sections, err := parseRcloneINIOrdered(confPath)
+	if err != nil {
+		return RcloneInspection{}, err
+	}
+	insp := RcloneInspection{
+		ConfigPath: confPath,
+		Drives:     []RcloneDriveCandidate{},
+		Crypts:     []RcloneCryptCandidate{},
+	}
+	for _, name := range order {
+		sec := sections[name]
+		typ := strings.ToLower(strings.TrimSpace(sec["type"]))
+		switch typ {
+		case "drive":
+			var tok struct {
+				RefreshToken string `json:"refresh_token"`
+			}
+			if rawTok := sec["token"]; rawTok != "" {
+				_ = json.Unmarshal([]byte(rawTok), &tok)
+			}
+			hasCID := strings.TrimSpace(sec["client_id"]) != ""
+			hasCSec := strings.TrimSpace(sec["client_secret"]) != ""
+			hasRT := strings.TrimSpace(tok.RefreshToken) != ""
+			insp.Drives = append(insp.Drives, RcloneDriveCandidate{
+				Name:            name,
+				HasOAuth:        hasCID && hasCSec && hasRT,
+				HasClientID:     hasCID,
+				HasClientSecret: hasCSec,
+				HasRefreshToken: hasRT,
+			})
+		case "crypt":
+			underRemote, underPath, ok := strings.Cut(sec["remote"], ":")
+			if !ok {
+				continue
+			}
+			insp.Crypts = append(insp.Crypts, RcloneCryptCandidate{
+				Name:             name,
+				UnderlyingRemote: strings.TrimSpace(underRemote),
+				RemotePath:       strings.Trim(strings.TrimSpace(underPath), "/"),
+				HasPassword:      strings.TrimSpace(sec["password"]) != "",
+			})
+		}
+	}
+	return insp, nil
+}
+
+// AutoSelectRemotes chooses the best Google Drive remote and optional matching
+// Crypt remote from an inspected rclone.conf using purely generic heuristics.
+func AutoSelectRemotes(insp RcloneInspection, preferredDrive, preferredRescue string) (string, string, error) {
+	prefDrive := strings.TrimRight(strings.TrimSpace(preferredDrive), ":")
+	prefRescue := strings.TrimRight(strings.TrimSpace(preferredRescue), ":")
+
+	var chosenDrive string
+	if prefDrive != "" {
+		found := false
+		for _, d := range insp.Drives {
+			if strings.EqualFold(d.Name, prefDrive) {
+				found = true
+				if !d.HasOAuth {
+					return "", "", fmt.Errorf("rclone 远端 %q 缺少完整 OAuth 凭证（需要 client_id、client_secret 与 refresh_token）", d.Name)
+				}
+				chosenDrive = d.Name
+				break
+			}
+		}
+		if !found {
+			return "", "", fmt.Errorf("在 rclone.conf 中未找到 Google Drive 远端 %q", prefDrive)
+		}
+	} else {
+		var ready []RcloneDriveCandidate
+		for _, d := range insp.Drives {
+			if d.HasOAuth {
+				ready = append(ready, d)
+			}
+		}
+		if len(ready) == 0 {
+			if len(insp.Drives) > 0 {
+				return "", "", fmt.Errorf("检测到 Google Drive 远端（%s），但缺少自定义 client_id / client_secret；直连 Drive API 需要自定义 OAuth 凭证，请改用手动编辑填写或在 rclone 中配置 OAuth Client", insp.Drives[0].Name)
+			}
+			return "", "", errors.New("rclone.conf 中未找到 type = drive 的 Google Drive 配置节")
+		}
+		// Prefer a Drive remote that already has a valid paired crypt remote.
+		chosenDrive = ready[0].Name
+		if len(ready) > 1 {
+			for _, d := range ready {
+				hasPaired := false
+				for _, c := range insp.Crypts {
+					if c.HasPassword && strings.EqualFold(c.UnderlyingRemote, d.Name) {
+						hasPaired = true
+						break
+					}
+				}
+				if hasPaired {
+					chosenDrive = d.Name
+					break
+				}
+			}
+		}
+	}
+
+	var chosenRescue string
+	if prefRescue != "" {
+		found := false
+		for _, c := range insp.Crypts {
+			if strings.EqualFold(c.Name, prefRescue) {
+				found = true
+				if !c.HasPassword {
+					return "", "", fmt.Errorf("加密抢救远端 %q 缺少 password 字段", c.Name)
+				}
+				chosenRescue = c.Name
+				break
+			}
+		}
+		if !found {
+			return "", "", fmt.Errorf("在 rclone.conf 中未找到加密远端 %q", prefRescue)
+		}
+	} else {
+		var matching []RcloneCryptCandidate
+		for _, c := range insp.Crypts {
+			if c.HasPassword && strings.EqualFold(c.UnderlyingRemote, chosenDrive) {
+				matching = append(matching, c)
+			}
+		}
+		if len(matching) == 1 {
+			chosenRescue = matching[0].Name
+		} else if len(matching) > 1 {
+			chosenRescue = matching[0].Name
+			for _, c := range matching {
+				low := strings.ToLower(c.Name + " " + c.RemotePath)
+				if strings.Contains(low, "rescue") || strings.Contains(low, "comfy") {
+					chosenRescue = c.Name
+					break
+				}
+			}
+		}
+	}
+
+	return chosenDrive, chosenRescue, nil
 }
 
 // ExtractDriveOAuth extracts OAuth client credentials and refresh token for a Google Drive
@@ -127,11 +367,10 @@ func ExtractRescueCrypt(confPath, rescueRemote string) (*CryptInfo, error) {
 	if pw1 == "" {
 		return nil, fmt.Errorf("rescue remote %q missing password", rescueRemote)
 	}
-	sum := sha256.Sum256([]byte(pw1 + ":" + pw2))
 	return &CryptInfo{
 		UnderlyingRemote: strings.TrimSpace(underRemote),
 		RemotePath:       strings.Trim(strings.TrimSpace(underPath), "/"),
-		KeyB64:           base64.StdEncoding.EncodeToString(sum[:]),
+		KeyB64:           DeriveRescueKeyB64(pw1, pw2),
 	}, nil
 }
 

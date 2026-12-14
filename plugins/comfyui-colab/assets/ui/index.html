@@ -1197,7 +1197,25 @@
           <div id="modelsTable"></div>
         </div>
 
-        <div id="pane-drive" class="pane-scroll" style="display:none;">
+        <div id="pane-drive" class="pane-scroll" style="display:none;flex-direction:column;gap:14px;">
+          <div id="driveConfigBar" style="background:var(--bg);padding:14px 16px;border-radius:14px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+            <div style="display:flex;flex-direction:column;gap:6px;min-width:260px;flex:1;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong style="font-size:13.5px;">Google Drive 与加密抢救便携配置</strong>
+                <span class="pill" id="driveOAuthPill">读取中...</span>
+                <span class="pill" id="driveRescuePill">加密抢救：--</span>
+                <span class="pill" id="driveSSHPill">SSH 密钥：--</span>
+                <span class="pill" id="driveRootPill">目录：ComfyUI_Colab</span>
+              </div>
+              <div class="sub" id="driveConfigSub">全部网盘凭证、加密抢救密钥与 SSH 隧道密钥均保存在插件专属数据目录，换机随数据迁移、运行期零依赖本机 rclone。</div>
+            </div>
+            <div class="actions">
+              <button type="button" class="btn btn-primary" id="btnImportRcloneDrive" style="height:36px;">一键导入本机 rclone 配置</button>
+              <button type="button" class="btn" id="btnOpenDriveConfigModal" style="height:36px;">手动编辑 / 改目录</button>
+              <button type="button" class="btn btn-danger-soft" id="btnClearDriveConfig" style="height:36px;display:none;">清除配置</button>
+            </div>
+          </div>
+
           <div id="driveContainer"></div>
         </div>
       </div>
@@ -1337,6 +1355,75 @@
     <div class="row" style="justify-content:flex-end;">
       <button type="button" class="btn" id="btnCancelBundleModal">取消</button>
       <button type="button" class="btn btn-primary" id="btnSaveBundle">保存组合包</button>
+    </div>
+  </div>
+</div>
+
+<!-- 编辑 Google Drive 与加密抢救便携配置弹窗 -->
+<div id="driveConfigModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="编辑 Google Drive 便携配置">
+  <div class="modal-card" style="max-width:660px;max-height:92vh;padding:18px 22px;gap:12px;">
+    <div class="row" style="flex:0 0 auto;">
+      <div>
+        <h2>Google Drive 与加密抢救配置</h2>
+        <div class="sub">保存在插件专属数据目录（换机便携、纯 Go 直连 Drive API，无需本机常驻 rclone）</div>
+      </div>
+      <button type="button" class="btn" id="btnCloseDriveConfigModal">关闭</button>
+    </div>
+
+    <div style="flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:10px;">
+      <div class="modal-step-box" style="padding:12px 14px;gap:8px;">
+        <div class="row">
+          <div class="modal-step-title"><span class="step-dot">A</span><span>从指定 rclone.conf 只读导入（推荐）</span></div>
+          <button type="button" class="btn btn-primary" id="btnModalImportRclone" style="height:32px;padding:0 14px;">读取并一键导入</button>
+        </div>
+        <div class="form-grid-equal">
+          <label class="field">Google Drive 整合包根目录
+            <input id="inpDriveRoot" placeholder="默认 ComfyUI_Colab" style="background:var(--surface);" />
+          </label>
+          <label class="field">rclone.conf 路径（留空自动查找）
+            <input id="inpRclonePath" placeholder="留空自动发现本机 rclone.conf" style="background:var(--surface);" />
+          </label>
+        </div>
+        <div class="form-grid-equal">
+          <label class="field">Drive 远端名（可选）
+            <input id="inpRcloneDriveRemote" placeholder="留空自动识别 type = drive" style="background:var(--surface);" />
+          </label>
+          <label class="field">加密抢救远端名（可选）
+            <input id="inpRcloneRescueRemote" placeholder="留空自动配对 type = crypt" style="background:var(--surface);" />
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-step-box" style="padding:12px 14px;gap:8px;">
+        <div class="modal-step-title"><span class="step-dot">B</span><span>或手动保存 / 修改凭证与抢救口令</span></div>
+        <label class="field">Google OAuth Client ID（留空保持原值）
+          <input id="inpDriveClientId" autocomplete="off" placeholder="xxxxx.apps.googleusercontent.com" style="background:var(--surface);" />
+        </label>
+        <div class="form-grid-equal">
+          <label class="field">OAuth Client Secret（留空保持原值）
+            <input id="inpDriveClientSecret" type="password" autocomplete="off" placeholder="GOCSPX-..." style="background:var(--surface);" />
+          </label>
+          <label class="field">OAuth Refresh Token（留空保持原值）
+            <input id="inpDriveRefreshToken" type="password" autocomplete="off" placeholder="1//..." style="background:var(--surface);" />
+          </label>
+        </div>
+        <div class="form-grid-equal">
+          <label class="field">加密抢救网盘路径（可选）
+            <input id="inpRescuePath" placeholder="例如 ComfyUI_Colab/rescue_vault" style="background:var(--surface);" />
+          </label>
+          <label class="field">加密抢救口令（可选，仅在重设时填写）
+            <input id="inpRescuePass" type="password" autocomplete="off" placeholder="用于派生 AES-256-GCM 密钥" style="background:var(--surface);" />
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <div class="row" style="flex:0 0 auto;">
+      <button type="button" class="btn" id="btnEnsureSSHKey">检查 / 生成便携 SSH 密钥</button>
+      <div class="actions">
+        <button type="button" class="btn" id="btnCancelDriveConfigModal">取消</button>
+        <button type="button" class="btn btn-primary" id="btnSaveDriveConfig">保存配置</button>
+      </div>
     </div>
   </div>
 </div>
@@ -1503,7 +1590,7 @@
       b.classList.toggle("active", b.getAttribute("data-asset-tab") === sub);
     });
     document.getElementById("pane-models").style.display = sub === "models" ? "flex" : "none";
-    document.getElementById("pane-drive").style.display = sub === "drive" ? "block" : "none";
+    document.getElementById("pane-drive").style.display = sub === "drive" ? "flex" : "none";
     document.getElementById("btnScanDrive").style.display = sub === "drive" ? "" : "none";
   }
   document.querySelectorAll("#assetSubBar .sub-tab").forEach(b => {
@@ -2030,12 +2117,77 @@
     }
   }
 
+  function renderDriveConfig() {
+    if (!overview) return;
+    const cfg = overview.drive_config || {};
+    const oauthPill = document.getElementById("driveOAuthPill");
+    const rescuePill = document.getElementById("driveRescuePill");
+    const sshPill = document.getElementById("driveSSHPill");
+    const rootPill = document.getElementById("driveRootPill");
+    const subEl = document.getElementById("driveConfigSub");
+    const clearBtn = document.getElementById("btnClearDriveConfig");
+
+    if (cfg.drive_configured) {
+      const srcLabel = cfg.drive_source === "plugin_data" ? "已存插件数据 · 换机便携" : "来自宿主配置";
+      oauthPill.textContent = `网盘 OAuth：${srcLabel}`;
+      oauthPill.className = "pill pill-ok";
+    } else {
+      oauthPill.textContent = "网盘 OAuth：未配置";
+      oauthPill.className = "pill pill-warn";
+    }
+
+    if (cfg.rescue_configured) {
+      rescuePill.textContent = cfg.rescue_remote_path ? `加密抢救：已就绪 (${cfg.rescue_remote_path})` : "加密抢救：已就绪";
+      rescuePill.className = "pill pill-ok";
+    } else {
+      rescuePill.textContent = "加密抢救：未配置";
+      rescuePill.className = "pill";
+    }
+
+    if (cfg.ssh_key_configured) {
+      sshPill.textContent = cfg.ssh_key_source === "plugin_data" ? "SSH 密钥：插件便携已就绪" : "SSH 密钥：宿主配置";
+      sshPill.className = "pill pill-ok";
+    } else {
+      sshPill.textContent = "SSH 密钥：首次开机自动生成";
+      sshPill.className = "pill";
+    }
+
+    rootPill.textContent = `根目录：${cfg.drive_root || overview.drive_root || "ComfyUI_Colab"}`;
+    rootPill.className = "pill pill-accent";
+
+    const details = [];
+    if (cfg.drive_remote_name) details.push(`远端：${cfg.drive_remote_name}`);
+    if (cfg.refresh_token_masked) details.push(`Token：${cfg.refresh_token_masked}`);
+    if (cfg.ssh_public_key_preview) details.push(`公钥：${cfg.ssh_public_key_preview}`);
+    subEl.textContent = details.length > 0
+      ? `保存在插件专属数据目录，换机零配置迁移 · ${details.join(" · ")}`
+      : "全部网盘凭证、加密抢救密钥与 SSH 隧道密钥均保存在插件专属数据目录，换机随数据迁移、运行期零依赖本机 rclone。";
+
+    const canClear = cfg.drive_source === "plugin_data" || cfg.rescue_source === "plugin_data";
+    clearBtn.style.display = canClear ? "" : "none";
+  }
+
   function renderDrive() {
     if (!overview) return;
+    renderDriveConfig();
     const dc = overview.drive_cache;
+    const cfg = overview.drive_config || {};
     const dcEl = document.getElementById("driveContainer");
     if (!dc) {
-      dcEl.innerHTML = `<div class="empty-state"><div class="empty-title">尚未扫描网盘整合包</div><div class="sub">点击右上角「扫描网盘整合包」读取 Google Drive 上的环境快照与私有 LoRA 清单。</div></div>`;
+      if (!cfg.drive_configured) {
+        dcEl.innerHTML = `<div class="empty-state">
+          <div class="empty-title">尚未绑定 Google Drive 网盘整合包</div>
+          <div class="sub" style="max-width:480px;">点击下方按钮可自动只读导入本机已有的 rclone 配置（同步提取 Google Drive OAuth、加密抢救密钥并生成便携 SSH 密钥），之后直接扫描你的整合包目录。</div>
+          <div class="actions" style="margin-top:4px;">
+            <button type="button" class="btn btn-primary" id="btnEmptyImportDrive">一键导入本机 rclone 配置</button>
+            <button type="button" class="btn" id="btnEmptyManualDrive">手动填写 OAuth 凭证</button>
+          </div>
+        </div>`;
+        document.getElementById("btnEmptyImportDrive")?.addEventListener("click", () => void importRcloneDriveConfig({}));
+        document.getElementById("btnEmptyManualDrive")?.addEventListener("click", openDriveConfigModal);
+      } else {
+        dcEl.innerHTML = `<div class="empty-state"><div class="empty-title">网盘已就绪，尚未扫描整合包</div><div class="sub">点击右上角「扫描网盘整合包」读取 Google Drive 上的环境快照与私有 LoRA 清单。</div></div>`;
+      }
       return;
     }
     let html = `<div class="sub" style="margin-bottom:10px;">目录：${esc(dc.drive_root)} · 最近扫描：${esc(dc.scanned_at)}</div>`;
@@ -2300,6 +2452,10 @@
       }
       if (document.getElementById("bundleModal").classList.contains("open")) {
         closeBundleModal();
+        return;
+      }
+      if (document.getElementById("driveConfigModal").classList.contains("open")) {
+        closeDriveConfigModal();
         return;
       }
     }
@@ -2723,6 +2879,122 @@
     } catch (e) {
       showToast("刷新余额失败：" + e.message, true);
     }
+  });
+
+  function openDriveConfigModal() {
+    const cfg = (overview && overview.drive_config) || {};
+    document.getElementById("inpDriveRoot").value = cfg.drive_root || (overview && overview.drive_root) || "ComfyUI_Colab";
+    document.getElementById("inpRclonePath").value = "";
+    document.getElementById("inpRcloneDriveRemote").value = cfg.drive_remote_name && cfg.drive_remote_name !== "manual" ? cfg.drive_remote_name : "";
+    document.getElementById("inpRcloneRescueRemote").value = cfg.rescue_remote_name && cfg.rescue_remote_name !== "manual" ? cfg.rescue_remote_name : "";
+    document.getElementById("inpDriveClientId").value = "";
+    document.getElementById("inpDriveClientSecret").value = "";
+    document.getElementById("inpDriveRefreshToken").value = "";
+    document.getElementById("inpRescuePath").value = cfg.rescue_remote_path || "";
+    document.getElementById("inpRescuePass").value = "";
+    document.getElementById("driveConfigModal").classList.add("open");
+  }
+
+  function closeDriveConfigModal() {
+    document.getElementById("driveConfigModal").classList.remove("open");
+  }
+
+  async function importRcloneDriveConfig(payload = {}, fromModal = false) {
+    const btnMain = document.getElementById("btnImportRcloneDrive");
+    const btnModal = document.getElementById("btnModalImportRclone");
+    if (btnMain) btnMain.disabled = true;
+    if (btnModal) btnModal.disabled = true;
+    showToast("正在只读导入本机 rclone 配置并扫描 Google Drive 整合包...");
+    try {
+      const res = await apiFetch(apiBase + "/drive/import-rclone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload || {}),
+      });
+      if (fromModal) closeDriveConfigModal();
+      const imp = res.import || {};
+      const rescueText = imp.selected_rescue ? ` + 加密抢救 (${imp.selected_rescue})` : "";
+      if (res.scan_error) {
+        showToast(`已导入 ${imp.selected_drive || "Drive"}${rescueText}，但扫描网盘失败：${res.scan_error}`, true);
+      } else if (res.snapshot) {
+        const profCount = Array.isArray(res.snapshot.profiles) ? res.snapshot.profiles.length : 0;
+        showToast(`导入成功（${imp.selected_drive || "Drive"}${rescueText}），已扫描到 ${profCount} 个整合包分组。`);
+      } else {
+        showToast(`导入成功（${imp.selected_drive || "Drive"}${rescueText}），便携网盘配置已就绪。`);
+      }
+      await loadOverview("drive");
+    } catch (e) {
+      showToast("导入 rclone 配置失败：" + e.message, true);
+    } finally {
+      if (btnMain) btnMain.disabled = false;
+      if (btnModal) btnModal.disabled = false;
+    }
+  }
+
+  async function saveManualDriveConfig() {
+    const body = {
+      drive_root: document.getElementById("inpDriveRoot").value.trim(),
+      client_id: document.getElementById("inpDriveClientId").value.trim(),
+      client_secret: document.getElementById("inpDriveClientSecret").value.trim(),
+      refresh_token: document.getElementById("inpDriveRefreshToken").value.trim(),
+      rescue_remote_path: document.getElementById("inpRescuePath").value.trim(),
+      rescue_passphrase: document.getElementById("inpRescuePass").value.trim(),
+    };
+    const btn = document.getElementById("btnSaveDriveConfig");
+    btn.disabled = true;
+    try {
+      await apiFetch(apiBase + "/drive/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      closeDriveConfigModal();
+      showToast("Google Drive 便携配置已保存。");
+      await loadOverview("drive");
+    } catch (e) {
+      showToast("保存网盘配置失败：" + e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function clearDriveConfig() {
+    try {
+      await apiFetch(apiBase + "/drive/config", { method: "DELETE" });
+      showToast("已清除插件保存的 Google Drive 与加密抢救凭证。");
+      await loadOverview("drive");
+    } catch (e) {
+      showToast("清除配置失败：" + e.message, true);
+    }
+  }
+
+  async function ensurePortableSSHKey() {
+    try {
+      const res = await apiFetch(apiBase + "/drive/ssh/ensure", { method: "POST" });
+      showToast(res.created ? "已生成插件专属便携 Ed25519 SSH 密钥。" : "插件便携 SSH 密钥已存在并校验通过。");
+      await loadOverview("drive");
+    } catch (e) {
+      showToast("生成便携 SSH 密钥失败：" + e.message, true);
+    }
+  }
+
+  document.getElementById("btnImportRcloneDrive").addEventListener("click", () => void importRcloneDriveConfig({}));
+  document.getElementById("btnOpenDriveConfigModal").addEventListener("click", openDriveConfigModal);
+  document.getElementById("btnCloseDriveConfigModal").addEventListener("click", closeDriveConfigModal);
+  document.getElementById("btnCancelDriveConfigModal").addEventListener("click", closeDriveConfigModal);
+  document.getElementById("btnClearDriveConfig").addEventListener("click", () => void clearDriveConfig());
+  document.getElementById("btnSaveDriveConfig").addEventListener("click", () => void saveManualDriveConfig());
+  document.getElementById("btnEnsureSSHKey").addEventListener("click", () => void ensurePortableSSHKey());
+  document.getElementById("btnModalImportRclone").addEventListener("click", () => {
+    void importRcloneDriveConfig({
+      rclone_config: document.getElementById("inpRclonePath").value.trim(),
+      drive_remote: document.getElementById("inpRcloneDriveRemote").value.trim(),
+      rescue_remote: document.getElementById("inpRcloneRescueRemote").value.trim(),
+      drive_root: document.getElementById("inpDriveRoot").value.trim(),
+    }, true);
+  });
+  document.getElementById("driveConfigModal").addEventListener("click", e => {
+    if (e.target === document.getElementById("driveConfigModal")) closeDriveConfigModal();
   });
 
   document.getElementById("btnScanDrive").addEventListener("click", async () => {
