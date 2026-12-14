@@ -1,0 +1,17 @@
+{
+  "id": "comfyui-colab",
+  "type": "comfyui-colab",
+  "name": "ComfyUI × Colab",
+  "version": "0.4.0",
+  "protocol_version": 1,
+  "description": "一站式 Google Colab 算力部署 ComfyUI 场景插件（全档位 GPU/TPU/CPU 参数与评分、余额账本、Drive 整合包、多模型、多实例并发与断网加密抢救）",
+  "tags": [
+    "Colab GPU/TPU",
+    "ComfyUI",
+    "Drive 整合包",
+    "加密抢救",
+    "多实例"
+  ],
+  "executable": "comfyui-colab-plugin.exe",
+  "workflows_subdir": "workflows"
+}
