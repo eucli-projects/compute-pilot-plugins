@@ -22,11 +22,21 @@ import (
 type ClientConfig struct {
 	ColabBin        string `json:"colab_bin"`
 	ColabConfigPath string `json:"colab_config_path,omitempty"`
+	AuthMode        string `json:"auth_mode,omitempty"`
+	CredentialsPath string `json:"credentials_path,omitempty"`
 	SSHBin          string `json:"ssh_bin"`
 	SSHHost         string `json:"ssh_host,omitempty"`
 	SSHIdentityPub  string `json:"ssh_identity_pub,omitempty"`
 	SSHIdentityKey  string `json:"ssh_identity_key,omitempty"`
 	SessionName     string `json:"session_name"`
+}
+
+// WhoAmIInfo holds identity details parsed from `colab whoami`.
+type WhoAmIInfo struct {
+	AuthProvider string   `json:"auth_provider,omitempty"`
+	Email        string   `json:"email,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
+	Raw          string   `json:"raw,omitempty"`
 }
 
 // UploadItem represents one file or inline payload to upload to a Colab VM.
@@ -40,6 +50,7 @@ type UploadItem struct {
 type TunnelSpec struct {
 	Bin      string
 	Args     []string
+	Env      []string
 	LocalURL string
 }
 
@@ -64,6 +75,20 @@ func NewClient(cfg ClientConfig) *Client {
 	return &Client{cfg: cfg}
 }
 
+// WithIsolatedADC returns a derived client that authenticates solely via the
+// specified Google ADC authorized_user file and isolated sessions state file,
+// never reading or writing the system OS keyring or default ~/.config/colab-cli.
+func (c *Client) WithIsolatedADC(credentialsPath, sessionsPath string) *Client {
+	derived := c.cfg
+	derived.AuthMode = "adc"
+	derived.CredentialsPath = strings.TrimSpace(credentialsPath)
+	derived.ColabConfigPath = strings.TrimSpace(sessionsPath)
+	// Always bypass global ~/.ssh/config host aliases so the tunnel ProxyCommand
+	// carries the isolated --auth adc --config flags and GOOGLE_APPLICATION_CREDENTIALS.
+	derived.SSHHost = ""
+	return NewClient(derived)
+}
+
 func (c *Client) WatchdogScript() string {
 	return assets.WatchdogPy
 }
@@ -83,7 +108,7 @@ func (c *Client) Provision(ctx context.Context, sessionName, hardware string, hi
 		return "", HardwareSpec{}, err
 	}
 	args := c.baseArgs(subArgs...)
-	out, err := runStreaming(ctx, "[colab-new]", sink, c.cfg.ColabBin, args...)
+	out, err := runStreaming(ctx, "[colab-new]", sink, c.cmdEnv(), c.cfg.ColabBin, args...)
 	if err != nil {
 		return "", spec, fmt.Errorf("colab new (%s) failed: %w\n%s", spec.ID, err, out)
 	}
@@ -103,7 +128,7 @@ func (c *Client) Upload(ctx context.Context, session string, items []UploadItem)
 			localPath = tmp
 			cleanupTmp = tmp
 		}
-		out, err := runBuffered(ctx, c.cfg.ColabBin, c.baseArgs("upload", "-s", session, localPath, item.RemotePath)...)
+		out, err := runBuffered(ctx, c.cmdEnv(), c.cfg.ColabBin, c.baseArgs("upload", "-s", session, localPath, item.RemotePath)...)
 		if cleanupTmp != "" {
 			_ = os.Remove(cleanupTmp)
 		}
@@ -135,7 +160,7 @@ func (c *Client) Exec(ctx context.Context, session, script string, timeoutSec in
 	if strings.TrimSpace(prefix) == "" {
 		prefix = "[colab-exec]"
 	}
-	out, err := runStreaming(ctx, prefix, sink, c.cfg.ColabBin, args...)
+	out, err := runStreaming(ctx, prefix, sink, c.cmdEnv(), c.cfg.ColabBin, args...)
 	if err != nil {
 		return out, fmt.Errorf("colab exec failed: %w\n%s", err, out)
 	}
@@ -144,13 +169,13 @@ func (c *Client) Exec(ctx context.Context, session, script string, timeoutSec in
 
 func (c *Client) DeleteRemoteFile(ctx context.Context, session, remotePath string) error {
 	session = c.ResolveSession(session)
-	_, err := runBuffered(ctx, c.cfg.ColabBin, c.baseArgs("rm", "-s", session, remotePath)...)
+	_, err := runBuffered(ctx, c.cmdEnv(), c.cfg.ColabBin, c.baseArgs("rm", "-s", session, remotePath)...)
 	return err
 }
 
 func (c *Client) Stop(ctx context.Context, session string) error {
 	session = c.ResolveSession(session)
-	out, err := runBuffered(ctx, c.cfg.ColabBin, c.baseArgs("stop", "-s", session)...)
+	out, err := runBuffered(ctx, c.cmdEnv(), c.cfg.ColabBin, c.baseArgs("stop", "-s", session)...)
 	if err != nil {
 		return fmt.Errorf("colab stop failed: %w\n%s", err, out)
 	}
@@ -158,12 +183,44 @@ func (c *Client) Stop(ctx context.Context, session string) error {
 }
 
 func (c *Client) Usage(ctx context.Context) (UsageInfo, error) {
-	out, err := runBuffered(ctx, c.cfg.ColabBin, c.baseArgs("usage")...)
+	out, err := runBuffered(ctx, c.cmdEnv(), c.cfg.ColabBin, c.baseArgs("usage")...)
 	info := ParseUsageText(out)
 	if err != nil {
 		return info, fmt.Errorf("colab usage failed: %w", err)
 	}
 	return info, nil
+}
+
+func (c *Client) WhoAmI(ctx context.Context) (WhoAmIInfo, error) {
+	out, err := runBuffered(ctx, c.cmdEnv(), c.cfg.ColabBin, c.baseArgs("whoami")...)
+	info := ParseWhoAmIText(out)
+	if err != nil {
+		return info, fmt.Errorf("colab whoami failed: %w\n%s", err, strings.TrimSpace(out))
+	}
+	return info, nil
+}
+
+// ParseWhoAmIText extracts provider, email, and scopes from `colab whoami` output.
+func ParseWhoAmIText(raw string) WhoAmIInfo {
+	info := WhoAmIInfo{Raw: strings.TrimSpace(raw)}
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		lower := strings.ToLower(trimmed)
+		switch {
+		case strings.HasPrefix(lower, "auth provider:"):
+			info.AuthProvider = strings.TrimSpace(trimmed[len("auth provider:"):])
+		case strings.HasPrefix(lower, "email:"):
+			val := strings.TrimSpace(trimmed[len("email:"):])
+			if val != "" && !strings.HasPrefix(val, "<") {
+				info.Email = val
+			}
+		case strings.HasPrefix(trimmed, "- "):
+			if sc := strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")); sc != "" {
+				info.Scopes = append(info.Scopes, sc)
+			}
+		}
+	}
+	return info
 }
 
 // BuildTunnelSpec constructs either the configured SSH alias (only for default session on port 8188)
@@ -177,7 +234,9 @@ func (c *Client) BuildTunnelSpec(session, localURL string, remotePort int) Tunne
 		remotePort = 8188
 	}
 
-	useAlias := strings.TrimSpace(c.cfg.SSHHost) != "" &&
+	isolated := strings.TrimSpace(c.cfg.AuthMode) != "" || strings.TrimSpace(c.cfg.ColabConfigPath) != "" || strings.TrimSpace(c.cfg.CredentialsPath) != ""
+	useAlias := !isolated &&
+		strings.TrimSpace(c.cfg.SSHHost) != "" &&
 		session == c.cfg.SessionName &&
 		strings.HasSuffix(localURL, ":8188") &&
 		remotePort == 8188
@@ -191,6 +250,7 @@ func (c *Client) BuildTunnelSpec(session, localURL string, remotePort int) Tunne
 				"-o", fmt.Sprintf("ConnectTimeout=%d", int(protocol.SSHConnectTimeout.Seconds())),
 				c.cfg.SSHHost,
 			},
+			Env:      c.cmdEnv(),
 			LocalURL: localURL,
 		}
 	}
@@ -199,11 +259,16 @@ func (c *Client) BuildTunnelSpec(session, localURL string, remotePort int) Tunne
 	if u, err := url.Parse(localURL); err == nil && u.Host != "" {
 		localBind = u.Host
 	}
-	proxyParts := []string{
-		filepath.ToSlash(c.cfg.ColabBin), "ssh", "--proxy-mode", "-s", session,
+	proxyParts := []string{quoteProxyArg(filepath.ToSlash(c.cfg.ColabBin))}
+	if mode := strings.TrimSpace(c.cfg.AuthMode); mode != "" {
+		proxyParts = append(proxyParts, "--auth", mode)
 	}
+	if cfgPath := strings.TrimSpace(c.cfg.ColabConfigPath); cfgPath != "" {
+		proxyParts = append(proxyParts, "--config", quoteProxyArg(filepath.ToSlash(cfgPath)))
+	}
+	proxyParts = append(proxyParts, "ssh", "--proxy-mode", "-s", session)
 	if strings.TrimSpace(c.cfg.SSHIdentityPub) != "" {
-		proxyParts = append(proxyParts, "-i", filepath.ToSlash(c.cfg.SSHIdentityPub))
+		proxyParts = append(proxyParts, "-i", quoteProxyArg(filepath.ToSlash(c.cfg.SSHIdentityPub)))
 	}
 	args := []string{
 		"-N",
@@ -223,6 +288,7 @@ func (c *Client) BuildTunnelSpec(session, localURL string, remotePort int) Tunne
 	return TunnelSpec{
 		Bin:      c.cfg.SSHBin,
 		Args:     args,
+		Env:      c.cmdEnv(),
 		LocalURL: localURL,
 	}
 }
@@ -235,6 +301,9 @@ func StartTunnelSupervisor(ctx context.Context, spec TunnelSpec, onState func(al
 				return
 			}
 			cmd := exec.CommandContext(ctx, spec.Bin, spec.Args...)
+			if len(spec.Env) > 0 {
+				cmd.Env = spec.Env
+			}
 			sw := &streamWriter{prefix: "[tunnel]", sink: func(_, line string) {
 				if onLog != nil {
 					onLog(line)
@@ -277,6 +346,9 @@ func StartTunnelSupervisor(ctx context.Context, spec TunnelSpec, onState func(al
 
 func (c *Client) baseArgs(sub ...string) []string {
 	var args []string
+	if mode := strings.TrimSpace(c.cfg.AuthMode); mode != "" {
+		args = append(args, "--auth", mode)
+	}
 	if strings.TrimSpace(c.cfg.ColabConfigPath) != "" {
 		args = append(args, "--config", c.cfg.ColabConfigPath)
 	}
@@ -284,8 +356,36 @@ func (c *Client) baseArgs(sub ...string) []string {
 	return args
 }
 
-func runBuffered(ctx context.Context, bin string, args ...string) (string, error) {
+func (c *Client) cmdEnv() []string {
+	credPath := strings.TrimSpace(c.cfg.CredentialsPath)
+	if credPath == "" {
+		return nil
+	}
+	base := os.Environ()
+	out := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, "GOOGLE_APPLICATION_CREDENTIALS") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GOOGLE_APPLICATION_CREDENTIALS="+credPath)
+	return out
+}
+
+func quoteProxyArg(s string) string {
+	if strings.ContainsAny(s, " \t\"") {
+		return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	}
+	return s
+}
+
+func runBuffered(ctx context.Context, env []string, bin string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -293,8 +393,11 @@ func runBuffered(ctx context.Context, bin string, args ...string) (string, error
 	return buf.String(), err
 }
 
-func runStreaming(ctx context.Context, prefix string, sink LogSink, bin string, args ...string) (string, error) {
+func runStreaming(ctx context.Context, prefix string, sink LogSink, env []string, bin string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
 	sw := &streamWriter{prefix: prefix, sink: sink}
 	cmd.Stdout = sw
 	cmd.Stderr = sw
