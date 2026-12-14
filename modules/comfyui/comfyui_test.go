@@ -174,3 +174,87 @@ func TestCredentialsStorePortablePersistencePrecedenceAndMasking(t *testing.T) {
 		t.Fatalf("expected cleared status, got %+v", cleared)
 	}
 }
+
+func TestFreeFormModelSubdirValidationAndBundles(t *testing.T) {
+	// Valid free-form subdirs
+	for raw, want := range map[string]string{
+		"":                   "checkpoints",
+		"  ":                 "checkpoints",
+		"diffusion_models":   "diffusion_models",
+		"text_encoders":      "text_encoders",
+		"loras\\style/anime": "loras/style/anime",
+		"/":                  "checkpoints",
+	} {
+		got, err := NormalizeSubdir(raw)
+		if raw == "/" {
+			if err == nil {
+				t.Fatalf("expected error for absolute slash subdir %q", raw)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Fatalf("NormalizeSubdir(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	// Invalid traversal / absolute subdirs
+	for _, bad := range []string{"../etc", "loras/../secret", "/abs/path", "C:\\models", "bad:dir"} {
+		if _, err := NormalizeSubdir(bad); err == nil {
+			t.Fatalf("expected NormalizeSubdir(%q) to fail", bad)
+		}
+	}
+
+	dir := t.TempDir()
+	store := NewModelCatalogStore()
+	if err := store.Init(dir, nil); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	if len(store.ListBundles()) != 0 {
+		t.Fatalf("fresh install must start with 0 bundles, got %d", len(store.ListBundles()))
+	}
+
+	if _, err := store.Add(CatalogModel{Filename: "main.safetensors", Subdir: "diffusion_models", URL: "https://example.com/main.safetensors"}); err != nil {
+		t.Fatalf("add diffusion model failed: %v", err)
+	}
+	if _, err := store.Add(CatalogModel{Filename: "enc.safetensors", Subdir: "text_encoders", URL: "https://example.com/enc.safetensors"}); err != nil {
+		t.Fatalf("add text encoder failed: %v", err)
+	}
+	if _, err := store.Add(CatalogModel{Filename: "vae.safetensors", Subdir: "vae", URL: "https://example.com/vae.safetensors"}); err != nil {
+		t.Fatalf("add vae failed: %v", err)
+	}
+	if _, err := store.Add(CatalogModel{Filename: "bad/name.safetensors", Subdir: "checkpoints", URL: "https://example.com/x"}); err == nil {
+		t.Fatalf("expected filename with path separator to be rejected")
+	}
+
+	bundles, err := store.UpsertBundle(ModelBundle{
+		Name:        "Split Architecture Suite",
+		Description: "Diffusion + Encoder + VAE",
+		Models:      []string{"main.safetensors", "enc.safetensors", "main.safetensors"},
+	})
+	if err != nil || len(bundles) != 1 || len(bundles[0].Models) != 2 {
+		t.Fatalf("unexpected bundles after upsert: %+v err=%v", bundles, err)
+	}
+
+	// Reload from disk
+	reloaded := NewModelCatalogStore()
+	if err := reloaded.Init(dir, nil); err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	if len(reloaded.ListBundles()) != 1 || reloaded.ListBundles()[0].Name != "Split Architecture Suite" {
+		t.Fatalf("bundles did not persist across reload: %+v", reloaded.ListBundles())
+	}
+
+	// Resolve bundle + individual model with dedup preserving order
+	sources, _, names := reloaded.ResolveBundlesAndModels(ProfileOptions{}, []string{bundles[0].ID}, []string{"enc.safetensors", "vae.safetensors"})
+	if len(sources) != 3 || len(names) != 3 {
+		t.Fatalf("expected 3 deduplicated resolved models, got %d (%v)", len(sources), names)
+	}
+	if sources[0].Subdir != "diffusion_models" || sources[1].Subdir != "text_encoders" || sources[2].Subdir != "vae" {
+		t.Fatalf("unexpected resolved subdirs: %+v", sources)
+	}
+
+	// Delete bundle
+	afterDel := reloaded.RemoveBundle(bundles[0].ID)
+	if len(afterDel) != 0 {
+		t.Fatalf("expected 0 bundles after delete, got %d", len(afterDel))
+	}
+}

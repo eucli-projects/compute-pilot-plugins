@@ -42,30 +42,32 @@ type Options struct {
 
 // StartParams defines the JSON payload accepted in StartRequest.Params by comfyui-colab.
 type StartParams struct {
+	AccountID       string   `json:"account_id,omitempty"`
+	Profile         string   `json:"profile,omitempty"`
+	Version         string   `json:"version,omitempty"`
+	Hardware        string   `json:"hardware,omitempty"`
+	HighMem         bool     `json:"high_mem,omitempty"`
+	LocalPort       int      `json:"local_port,omitempty"`
+	SelectedBundles []string `json:"selected_bundles,omitempty"`
+	SelectedModels  []string `json:"selected_models,omitempty"`
+	SkipAssets      bool     `json:"skip_assets,omitempty"`
+}
+
+// BuildAssetsParams defines the JSON payload for the "build-assets" action.
+type BuildAssetsParams struct {
 	AccountID      string   `json:"account_id,omitempty"`
 	Profile        string   `json:"profile,omitempty"`
 	Version        string   `json:"version,omitempty"`
 	Hardware       string   `json:"hardware,omitempty"`
 	HighMem        bool     `json:"high_mem,omitempty"`
-	LocalPort      int      `json:"local_port,omitempty"`
-	SelectedModels []string `json:"selected_models,omitempty"`
-	SkipAssets     bool     `json:"skip_assets,omitempty"`
-}
-
-// BuildAssetsParams defines the JSON payload for the "build-assets" action.
-type BuildAssetsParams struct {
-	AccountID     string   `json:"account_id,omitempty"`
-	Profile       string   `json:"profile,omitempty"`
-	Version       string   `json:"version,omitempty"`
-	Hardware      string   `json:"hardware,omitempty"`
-	HighMem       bool     `json:"high_mem,omitempty"`
-	PackEnv       bool     `json:"pack_env"`
-	Incremental   bool     `json:"incremental"`
-	CustomNodes   []string `json:"custom_nodes,omitempty"`
-	KeepVersions  int      `json:"keep_versions,omitempty"`
-	ModelURL      string   `json:"model_url,omitempty"`
-	ModelFilename string   `json:"model_filename,omitempty"`
-	ModelSubdir   string   `json:"model_subdir,omitempty"`
+	PackEnv        bool     `json:"pack_env"`
+	Incremental    bool     `json:"incremental"`
+	CustomNodes    []string `json:"custom_nodes,omitempty"`
+	KeepVersions   int      `json:"keep_versions,omitempty"`
+	SkipSmokeCheck bool     `json:"skip_smoke_check,omitempty"`
+	ModelURL       string   `json:"model_url,omitempty"`
+	ModelFilename  string   `json:"model_filename,omitempty"`
+	ModelSubdir    string   `json:"model_subdir,omitempty"`
 }
 
 func ParseOptions(raw map[string]any) (Options, error) {

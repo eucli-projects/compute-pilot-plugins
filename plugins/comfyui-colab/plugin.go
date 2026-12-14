@@ -66,6 +66,7 @@ type Plugin struct {
 	driveCache *colab.DriveCacheStore
 	models     *comfyui.ModelCatalogStore
 	creds      *comfyui.CredentialsStore
+	prefs      *PrefsStore
 
 	mu        sync.Mutex
 	instances map[string]*runningInstance
@@ -96,6 +97,7 @@ func Factory(id string, raw map[string]any) (plugin.ScenarioPlugin, error) {
 		driveCache: colab.NewDriveCacheStore(),
 		models:     comfyui.NewModelCatalogStore(),
 		creds:      comfyui.NewCredentialsStore(),
+		prefs:      NewPrefsStore(),
 		instances:  make(map[string]*runningInstance),
 	}, nil
 }
@@ -126,6 +128,9 @@ func (p *Plugin) Init(_ context.Context, host plugin.HostContext) error {
 		return err
 	}
 	if err := p.creds.SetDir(host.DataDir); err != nil {
+		return err
+	}
+	if err := p.prefs.SetDir(host.DataDir); err != nil {
 		return err
 	}
 	supCtx, cancel := context.WithCancel(context.Background())
@@ -608,6 +613,8 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 		sessionName = sanitizeSessionName(p.opts.SessionName + "-" + instID)
 	}
 
+	_, _, resolvedNames := p.models.ResolveBundlesAndModels(profCfg, params.SelectedBundles, params.SelectedModels)
+
 	waitCh := make(chan struct{})
 	inst = &runningInstance{
 		id:             instID,
@@ -620,7 +627,7 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 		version:        strings.TrimSpace(params.Version),
 		hardware:       hw,
 		highMem:        highMem,
-		selectedModels: append([]string(nil), params.SelectedModels...),
+		selectedModels: append([]string(nil), resolvedNames...),
 		localURL:       localURL,
 		localPort:      port,
 		startWaitCh:    waitCh,
@@ -671,7 +678,7 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 		Hardware:       hw,
 		HighMem:        highMem,
 		LocalURL:       localURL,
-		SelectedModels: append([]string(nil), params.SelectedModels...),
+		SelectedModels: append([]string(nil), resolvedNames...),
 		StartedAt:      inst.startedAt.UTC().Format(time.RFC3339),
 		StartBalance:   startBal,
 		HourlyRate:     ptrIfPos(rate),
@@ -736,7 +743,7 @@ func (p *Plugin) bootInstance(
 		}
 	}
 
-	models, activeCkpt := p.models.ResolveSelectedModels(profCfg, params.SelectedModels)
+	models, activeCkpt, _ := p.models.ResolveBundlesAndModels(profCfg, params.SelectedBundles, params.SelectedModels)
 	bootCfg := map[string]any{
 		"drive_root":           p.opts.DriveRoot,
 		"profile":              profName,
@@ -845,11 +852,15 @@ func (p *Plugin) stopOneInstance(ctx context.Context, inst *runningInstance, rea
 
 	p.emitLog(inst.id, "[stop]", fmt.Sprintf("stopping instance (reason=%s)", reason))
 
-	sCtx, sCancel := context.WithTimeout(context.Background(), protocol.PreStopSyncTimeout)
-	if n := p.syncOneOutputs(sCtx, inst); n > 0 {
-		p.emitLog(inst.id, "[sync]", fmt.Sprintf("final pre-stop sweep saved %d file(s)", n))
+	if p.prefs.AutoSyncOutputs() {
+		sCtx, sCancel := context.WithTimeout(context.Background(), protocol.PreStopSyncTimeout)
+		if n := p.syncOneOutputs(sCtx, inst); n > 0 {
+			p.emitLog(inst.id, "[sync]", fmt.Sprintf("final pre-stop sweep saved %d file(s)", n))
+		}
+		sCancel()
+	} else {
+		p.emitLog(inst.id, "[sync]", "auto-sync disabled; skipping pre-stop output sweep")
 	}
-	sCancel()
 
 	p.stopTunnel(inst)
 
@@ -1071,18 +1082,23 @@ func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (str
 	if keep <= 0 {
 		keep = p.opts.KeepVersions
 	}
+	modelSubdir, err := comfyui.NormalizeSubdir(req.ModelSubdir)
+	if err != nil {
+		return "", err
+	}
 	cfgPayload := map[string]any{
-		"drive_root":     p.opts.DriveRoot,
-		"profile":        profName,
-		"version":        strings.TrimSpace(req.Version),
-		"pack_env":       req.PackEnv,
-		"incremental":    req.Incremental,
-		"custom_nodes":   req.CustomNodes,
-		"keep_versions":  keep,
-		"model_url":      strings.TrimSpace(req.ModelURL),
-		"model_filename": strings.TrimSpace(req.ModelFilename),
-		"model_subdir":   comfyui.DefaultSubdir(req.ModelSubdir),
-		"drive_oauth":    driveOAuth,
+		"drive_root":       p.opts.DriveRoot,
+		"profile":          profName,
+		"version":          strings.TrimSpace(req.Version),
+		"pack_env":         req.PackEnv,
+		"incremental":      req.Incremental,
+		"custom_nodes":     req.CustomNodes,
+		"keep_versions":    keep,
+		"skip_smoke_check": req.SkipSmokeCheck,
+		"model_url":        strings.TrimSpace(req.ModelURL),
+		"model_filename":   strings.TrimSpace(req.ModelFilename),
+		"model_subdir":     modelSubdir,
+		"drive_oauth":      driveOAuth,
 	}
 	rawCfg, err := json.MarshalIndent(cfgPayload, "", "  ")
 	if err != nil {
@@ -1110,7 +1126,6 @@ func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (str
 
 	if err := buildCli.Upload(buildCtx, session, []colab.UploadItem{
 		{RemotePath: "/tmp/build_assets_cfg.json", Content: string(rawCfg)},
-		{RemotePath: "/tmp/build_assets_runner.py", Content: comfyui.BuildAssetsScript()},
 	}); err != nil {
 		return "", err
 	}
@@ -1140,12 +1155,14 @@ func (p *Plugin) runSupervision(ctx context.Context) {
 			if len(insts) == 0 {
 				continue
 			}
-			for _, inst := range insts {
-				inst.mu.Lock()
-				ready := inst.state == protocol.StateReady
-				inst.mu.Unlock()
-				if ready {
-					p.syncOneOutputs(ctx, inst)
+			if p.prefs.AutoSyncOutputs() {
+				for _, inst := range insts {
+					inst.mu.Lock()
+					ready := inst.state == protocol.StateReady
+					inst.mu.Unlock()
+					if ready {
+						p.syncOneOutputs(ctx, inst)
+					}
 				}
 			}
 			p.notifyChanged()
@@ -1306,7 +1323,9 @@ func (p *Plugin) HTTPHandler() http.Handler {
 			"records":            recs,
 			"ledger_summary":     sum,
 			"models":             p.models.List(),
+			"model_bundles":      p.models.ListBundles(),
 			"credentials":        p.creds.Status(),
+			"prefs":              p.prefs.Get(),
 			"drive_cache":        p.driveCache.Load(),
 			"outputs":            comfyui.ListRecentOutputs(p.host.OutputDir, 40),
 		})
@@ -1603,6 +1622,60 @@ func (p *Plugin) HTTPHandler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, res)
 	})
+	mux.HandleFunc("/prefs", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, p.prefs.Get())
+		case http.MethodPost:
+			var body struct {
+				AutoSyncOutputs *bool `json:"auto_sync_outputs"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			if body.AutoSyncOutputs == nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": "auto_sync_outputs is required"})
+				return
+			}
+			updated, err := p.prefs.SetAutoSyncOutputs(*body.AutoSyncOutputs)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, updated)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or POST"})
+		}
+	})
+	mux.HandleFunc("/model-bundles", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]any{"bundles": p.models.ListBundles()})
+		case http.MethodPost:
+			var b comfyui.ModelBundle
+			if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			list, err := p.models.UpsertBundle(b)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"bundles": list})
+		case http.MethodDelete:
+			id := strings.TrimSpace(r.URL.Query().Get("id"))
+			if id == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"message": "missing bundle id"})
+				return
+			}
+			list := p.models.RemoveBundle(id)
+			writeJSON(w, http.StatusOK, map[string]any{"bundles": list})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
+		}
+	})
 	mux.HandleFunc("/models", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -1644,26 +1717,28 @@ func (p *Plugin) HTTPHandler() http.Handler {
 			return
 		}
 		var body struct {
-			InstanceID     string   `json:"instance_id,omitempty"`
-			AccountID      string   `json:"account_id,omitempty"`
-			Profile        string   `json:"profile,omitempty"`
-			Version        string   `json:"version,omitempty"`
-			Hardware       string   `json:"hardware,omitempty"`
-			HighMem        bool     `json:"high_mem,omitempty"`
-			LocalPort      int      `json:"local_port,omitempty"`
-			SelectedModels []string `json:"selected_models,omitempty"`
-			SkipAssets     bool     `json:"skip_assets,omitempty"`
+			InstanceID      string   `json:"instance_id,omitempty"`
+			AccountID       string   `json:"account_id,omitempty"`
+			Profile         string   `json:"profile,omitempty"`
+			Version         string   `json:"version,omitempty"`
+			Hardware        string   `json:"hardware,omitempty"`
+			HighMem         bool     `json:"high_mem,omitempty"`
+			LocalPort       int      `json:"local_port,omitempty"`
+			SelectedBundles []string `json:"selected_bundles,omitempty"`
+			SelectedModels  []string `json:"selected_models,omitempty"`
+			SkipAssets      bool     `json:"skip_assets,omitempty"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		rawParams, _ := json.Marshal(StartParams{
-			AccountID:      body.AccountID,
-			Profile:        body.Profile,
-			Version:        body.Version,
-			Hardware:       body.Hardware,
-			HighMem:        body.HighMem,
-			LocalPort:      body.LocalPort,
-			SelectedModels: body.SelectedModels,
-			SkipAssets:     body.SkipAssets,
+			AccountID:       body.AccountID,
+			Profile:         body.Profile,
+			Version:         body.Version,
+			Hardware:        body.Hardware,
+			HighMem:         body.HighMem,
+			LocalPort:       body.LocalPort,
+			SelectedBundles: body.SelectedBundles,
+			SelectedModels:  body.SelectedModels,
+			SkipAssets:      body.SkipAssets,
 		})
 		sum, err := p.Start(r.Context(), protocol.StartRequest{
 			PluginID:   p.id,
