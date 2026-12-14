@@ -250,84 +250,141 @@ def _dir_size_bytes(root: str) -> int:
     return total
 
 
-def pull_direct_models(models: list[dict], stage_root: str) -> list[tuple[str, str, str]]:
+def _sanitize_subdir(raw_subdir: str) -> str:
+    s = str(raw_subdir or "").strip().replace("\\", "/")
+    if not s:
+        return "checkpoints"
+    if s.startswith("/") or ":" in s:
+        raise ValueError(f"unsafe model subdir: {raw_subdir!r}")
+    parts = [p.strip() for p in s.strip("/").split("/") if p.strip()]
+    if not parts:
+        return "checkpoints"
+    for p in parts:
+        if p in (".", "..") or any(ord(c) < 32 for c in p):
+            raise ValueError(f"unsafe model subdir segment: {raw_subdir!r}")
+    return "/".join(parts)
+
+
+def _pull_one_model(idx: int, m: dict, stage_root: str, hf_tok: str) -> tuple[str, str, str] | None:
+    url = str(m.get("url", "")).strip()
+    filename = os.path.basename(str(m.get("filename", "")).strip())
+    subdir = _sanitize_subdir(str(m.get("subdir", "checkpoints")))
+    if not url or not filename:
+        return None
+
+    final_path = os.path.join(COMFY_DIR, "models", subdir, filename)
+    if os.path.exists(final_path) and os.path.getsize(final_path) > 1024 * 1024:
+        log(f"Model already cached locally: {subdir}/{filename}")
+        return None
+
+    job_dir = os.path.join(stage_root, f"job_{idx:02d}")
+    os.makedirs(job_dir, exist_ok=True)
+    stage_path = os.path.join(job_dir, filename)
+
+    t0 = time.time()
+    hf_match = _HF_RESOLVE_RE.match(url)
+    if hf_match:
+        repo_id, revision, hf_file = hf_match.group(1), hf_match.group(2), urllib.parse.unquote(hf_match.group(3))
+        log(f"Pulling {subdir}/{filename} via official huggingface_hub (Xet high-perf)...")
+        stop_hb = threading.Event()
+
+        def _hb() -> None:
+            while not stop_hb.wait(10):
+                mb = _dir_size_bytes(job_dir) / (1024 * 1024)
+                el = max(0.1, time.time() - t0)
+                log(f"  downloading {filename}... {mb:.0f} MiB ({el:.0f}s elapsed)")
+
+        hb_thread = threading.Thread(target=_hb, daemon=True)
+        hb_thread.start()
+        try:
+            from huggingface_hub import hf_hub_download
+            downloaded = hf_hub_download(
+                repo_id=repo_id,
+                filename=hf_file,
+                revision=revision,
+                local_dir=job_dir,
+                token=hf_tok or None,
+            )
+        finally:
+            stop_hb.set()
+            hb_thread.join(timeout=1)
+
+        if os.path.abspath(downloaded) != os.path.abspath(stage_path):
+            os.replace(downloaded, stage_path)
+    else:
+        log(f"Pulling {subdir}/{filename} via Python HTTPS stream...")
+        headers = {"User-Agent": "colab-gateway/1.0"}
+        if hf_tok and "huggingface.co" in url:
+            headers["Authorization"] = f"Bearer {hf_tok}"
+        req = urllib.request.Request(url, headers=headers)
+        part_path = stage_path + ".part"
+        downloaded_bytes = 0
+        last_log = t0
+        with urllib.request.urlopen(req, timeout=300) as resp, open(part_path, "wb") as out:
+            while True:
+                chunk = resp.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded_bytes += len(chunk)
+                now = time.time()
+                if now - last_log >= 10:
+                    log(f"  downloading {filename}... {downloaded_bytes / (1024 * 1024):.0f} MiB")
+                    last_log = now
+        os.replace(part_path, stage_path)
+
+    size_mib = os.path.getsize(stage_path) / (1024 * 1024)
+    elapsed = max(0.01, time.time() - t0)
+    log(f"Model ready: {subdir}/{filename} ({size_mib:.1f} MiB in {elapsed:.1f}s, {size_mib/elapsed:.1f} MiB/s)")
+    return (stage_path, subdir, filename)
+
+
+def pull_direct_models(models: list[dict], stage_root: str, max_workers: int = 3) -> list[tuple[str, str, str]]:
     if not models:
         return []
     hf_tok = os.environ.get("HF_TOKEN", "").strip()
     os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-    staged: list[tuple[str, str, str]] = []
 
+    deduped: list[dict] = []
+    seen: set[tuple[str, str]] = set()
     for m in models:
         url = str(m.get("url", "")).strip()
-        filename = str(m.get("filename", "")).strip()
-        subdir = str(m.get("subdir", "checkpoints")).strip() or "checkpoints"
+        filename = os.path.basename(str(m.get("filename", "")).strip())
         if not url or not filename:
             continue
-
-        final_path = os.path.join(COMFY_DIR, "models", subdir, filename)
-        if os.path.exists(final_path) and os.path.getsize(final_path) > 50 * 1024 * 1024:
-            log(f"Model already cached locally: {subdir}/{filename}")
+        subdir = _sanitize_subdir(str(m.get("subdir", "checkpoints")))
+        key = (subdir.lower(), filename.lower())
+        if key in seen:
             continue
+        seen.add(key)
+        deduped.append({"url": url, "filename": filename, "subdir": subdir})
 
-        stage_dir = os.path.join(stage_root, subdir)
-        os.makedirs(stage_dir, exist_ok=True)
-        stage_path = os.path.join(stage_dir, filename)
+    if not deduped:
+        return []
 
-        t0 = time.time()
-        hf_match = _HF_RESOLVE_RE.match(url)
-        if hf_match:
-            repo_id, revision, hf_file = hf_match.group(1), hf_match.group(2), urllib.parse.unquote(hf_match.group(3))
-            log(f"Pulling {subdir}/{filename} via official huggingface_hub (Xet high-perf)...")
-            stop_hb = threading.Event()
+    workers = max(1, min(int(max_workers or 3), len(deduped)))
+    if workers > 1:
+        log(f"Downloading {len(deduped)} model file(s) concurrently (workers={workers})...")
 
-            def _hb() -> None:
-                while not stop_hb.wait(10):
-                    mb = _dir_size_bytes(stage_dir) / (1024 * 1024)
-                    el = max(0.1, time.time() - t0)
-                    log(f"  downloading {filename}... {mb:.0f} MiB ({el:.0f}s elapsed)")
-
-            hb_thread = threading.Thread(target=_hb, daemon=True)
-            hb_thread.start()
+    staged: list[tuple[str, str, str]] = []
+    errors: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(_pull_one_model, idx, item, stage_root, hf_tok): item
+            for idx, item in enumerate(deduped)
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            item = future_map[fut]
             try:
-                from huggingface_hub import hf_hub_download
-                downloaded = hf_hub_download(
-                    repo_id=repo_id,
-                    filename=hf_file,
-                    revision=revision,
-                    local_dir=stage_dir,
-                    token=hf_tok or None,
-                )
-            finally:
-                stop_hb.set()
-                hb_thread.join(timeout=1)
+                res = fut.result()
+                if res is not None:
+                    staged.append(res)
+            except Exception as exc:
+                errors.append(f"{item['subdir']}/{item['filename']}: {exc}")
 
-            if os.path.abspath(downloaded) != os.path.abspath(stage_path):
-                os.replace(downloaded, stage_path)
-        else:
-            log(f"Pulling {subdir}/{filename} via Python HTTPS stream...")
-            headers = {"User-Agent": "colab-gateway/1.0"}
-            if hf_tok and "huggingface.co" in url:
-                headers["Authorization"] = f"Bearer {hf_tok}"
-            req = urllib.request.Request(url, headers=headers)
-            downloaded_bytes = 0
-            last_log = t0
-            with urllib.request.urlopen(req, timeout=300) as resp, open(stage_path, "wb") as out:
-                while True:
-                    chunk = resp.read(4 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    downloaded_bytes += len(chunk)
-                    now = time.time()
-                    if now - last_log >= 10:
-                        log(f"  downloading {filename}... {downloaded_bytes / (1024 * 1024):.0f} MiB")
-                        last_log = now
-
-        size_mib = os.path.getsize(stage_path) / (1024 * 1024)
-        elapsed = max(0.01, time.time() - t0)
-        log(f"Model ready: {filename} ({size_mib:.1f} MiB in {elapsed:.1f}s, {size_mib/elapsed:.1f} MiB/s)")
-        staged.append((stage_path, subdir, filename))
+    if errors:
+        raise RuntimeError("Failed to download model(s): " + "; ".join(errors))
     return staged
 
 
@@ -473,6 +530,7 @@ def main() -> None:
     version = str(cfg.get("version", "")).strip()
     direct_models = cfg.get("direct_models") or []
     skip_models = bool(cfg.get("skip_models", False))
+    dl_workers = int(cfg.get("model_download_concurrency", 3) or 3)
 
     gdrive: GDriveClient | None = None
     oauth = cfg.get("drive_oauth") or {}
@@ -492,7 +550,7 @@ def main() -> None:
         f_env = pool.submit(restore_comfy_and_deps, gdrive, drive_root, profile, version)
         f_models = None
         if not skip_models and direct_models:
-            f_models = pool.submit(pull_direct_models, direct_models, stage_root)
+            f_models = pool.submit(pull_direct_models, direct_models, stage_root, dl_workers)
         f_env.result()
         if f_models is not None:
             staged_models = f_models.result()

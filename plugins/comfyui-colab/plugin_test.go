@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"compute-pilot-plugins/internal/plugin"
@@ -245,5 +247,191 @@ func TestMultiAccountPoolEndpointsZeroSecretLeakAndActiveGuard(t *testing.T) {
 	}
 	if p.accounts.Count() != 1 {
 		t.Fatalf("expected 1 account remaining, got %d", p.accounts.Count())
+	}
+}
+
+func TestAutoSyncOutputsTogglePersistenceAndStrictGating(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "plugin")
+	outDir := filepath.Join(tmp, "outputs")
+	_ = os.MkdirAll(outDir, 0o755)
+
+	var historyHits atomic.Int32
+	mockComfy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/history":
+			historyHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"p1":{"outputs":{"9":{"images":[{"filename":"sample.png","subfolder":"","type":"output"}]}}}}`))
+		case "/view":
+			_, _ = w.Write([]byte("FAKEPNGDATA"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockComfy.Close()
+
+	newPlugin := func() *Plugin {
+		raw, err := Factory("comfyui-colab", map[string]any{
+			"default_hardware": "L4",
+			"default_profile":  "image",
+			"colab_bin":        "nonexistent-colab-for-unit-test",
+		})
+		if err != nil {
+			t.Fatalf("Factory failed: %v", err)
+		}
+		pl := raw.(*Plugin)
+		if err := pl.Init(context.Background(), plugin.HostContext{
+			PluginID:      "comfyui-colab",
+			DataDir:       dataDir,
+			GlobalDataDir: tmp,
+			OutputDir:     outDir,
+		}); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		return pl
+	}
+
+	p1 := newPlugin()
+	hp1 := p1.HTTPHandler()
+
+	// Default must be true
+	recGet := httptest.NewRecorder()
+	hp1.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/prefs", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET /prefs failed: %d", recGet.Code)
+	}
+	var pr PluginPrefs
+	if err := json.Unmarshal(recGet.Body.Bytes(), &pr); err != nil || !pr.AutoSyncOutputs {
+		t.Fatalf("expected default auto_sync_outputs=true, got %+v err=%v", pr, err)
+	}
+
+	// Toggle OFF via POST /prefs
+	recPost := httptest.NewRecorder()
+	hp1.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, "/prefs", bytes.NewBufferString(`{"auto_sync_outputs":false}`)))
+	if recPost.Code != http.StatusOK {
+		t.Fatalf("POST /prefs failed: %d %s", recPost.Code, recPost.Body.String())
+	}
+	_ = p1.Shutdown(context.Background())
+
+	// Reload fresh Plugin instance on same DataDir -> must persist false!
+	p2 := newPlugin()
+	defer func() { _ = p2.Shutdown(context.Background()) }()
+	if p2.prefs.AutoSyncOutputs() {
+		t.Fatalf("expected auto_sync_outputs=false to persist across restart")
+	}
+
+	// When disabled, stopOneInstance must NOT call /history or download any files
+	instDisabled := &runningInstance{
+		id:         "inst-off",
+		state:      "ready",
+		localURL:   mockComfy.URL,
+		syncedKeys: make(map[string]struct{}),
+	}
+	p2.mu.Lock()
+	p2.instances[instDisabled.id] = instDisabled
+	p2.mu.Unlock()
+	_ = p2.stopOneInstance(context.Background(), instDisabled, "test_off")
+	if hits := historyHits.Load(); hits != 0 {
+		t.Fatalf("expected 0 /history requests while auto_sync_outputs=false, got %d", hits)
+	}
+	if entries, _ := os.ReadDir(outDir); len(entries) != 0 {
+		t.Fatalf("expected 0 downloaded files while auto_sync_outputs=false, got %d", len(entries))
+	}
+
+	// Toggle ON via POST /prefs -> stopOneInstance MUST sweep & download output
+	hp2 := p2.HTTPHandler()
+	recOn := httptest.NewRecorder()
+	hp2.ServeHTTP(recOn, httptest.NewRequest(http.MethodPost, "/prefs", bytes.NewBufferString(`{"auto_sync_outputs":true}`)))
+	if recOn.Code != http.StatusOK {
+		t.Fatalf("POST /prefs true failed: %d", recOn.Code)
+	}
+	instEnabled := &runningInstance{
+		id:         "inst-on",
+		state:      "ready",
+		localURL:   mockComfy.URL,
+		syncedKeys: make(map[string]struct{}),
+	}
+	p2.mu.Lock()
+	p2.instances[instEnabled.id] = instEnabled
+	p2.mu.Unlock()
+	_ = p2.stopOneInstance(context.Background(), instEnabled, "test_on")
+	if hits := historyHits.Load(); hits == 0 {
+		t.Fatalf("expected /history sweep when auto_sync_outputs=true, got 0 hits")
+	}
+	if entries, _ := os.ReadDir(outDir); len(entries) != 1 {
+		t.Fatalf("expected 1 downloaded file when auto_sync_outputs=true, got %d", len(entries))
+	}
+}
+
+func TestFreeSubdirAndModelBundlesHTTPRoutes(t *testing.T) {
+	tmp := t.TempDir()
+	raw, err := Factory("comfyui-colab", map[string]any{"default_hardware": "L4", "default_profile": "image"})
+	if err != nil {
+		t.Fatalf("Factory failed: %v", err)
+	}
+	p := raw.(*Plugin)
+	if err := p.Init(context.Background(), plugin.HostContext{
+		PluginID:      "comfyui-colab",
+		DataDir:       filepath.Join(tmp, "plugin"),
+		GlobalDataDir: tmp,
+		OutputDir:     filepath.Join(tmp, "outputs"),
+	}); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+	hp := p.HTTPHandler()
+
+	// Reject traversal subdir
+	recBad := httptest.NewRecorder()
+	hp.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/models", bytes.NewBufferString(`{"filename":"x.safetensors","subdir":"../escape","url":"https://example.com/x"}`)))
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsafe subdir, got %d %s", recBad.Code, recBad.Body.String())
+	}
+
+	// Accept modern free-form subdirs
+	for _, payload := range []string{
+		`{"filename":"model_main.safetensors","subdir":"diffusion_models","url":"https://example.com/main"}`,
+		`{"filename":"model_te.safetensors","subdir":"text_encoders","url":"https://example.com/te"}`,
+	} {
+		rec := httptest.NewRecorder()
+		hp.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/models", bytes.NewBufferString(payload)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /models failed for %s: %d %s", payload, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Create bundle via POST /model-bundles
+	recB := httptest.NewRecorder()
+	hp.ServeHTTP(recB, httptest.NewRequest(http.MethodPost, "/model-bundles", bytes.NewBufferString(`{"name":"Suite A","description":"Two-file kit","models":["model_main.safetensors","model_te.safetensors"]}`)))
+	if recB.Code != http.StatusOK {
+		t.Fatalf("POST /model-bundles failed: %d %s", recB.Code, recB.Body.String())
+	}
+	var bResp struct {
+		Bundles []comfyui.ModelBundle `json:"bundles"`
+	}
+	if err := json.Unmarshal(recB.Body.Bytes(), &bResp); err != nil || len(bResp.Bundles) != 1 {
+		t.Fatalf("unexpected bundle response: %+v err=%v", bResp, err)
+	}
+
+	// Verify /overview includes prefs & model_bundles
+	recOv := httptest.NewRecorder()
+	hp.ServeHTTP(recOv, httptest.NewRequest(http.MethodGet, "/overview", nil))
+	var ov struct {
+		Prefs        PluginPrefs           `json:"prefs"`
+		ModelBundles []comfyui.ModelBundle `json:"model_bundles"`
+	}
+	if err := json.Unmarshal(recOv.Body.Bytes(), &ov); err != nil || !ov.Prefs.AutoSyncOutputs || len(ov.ModelBundles) != 1 {
+		t.Fatalf("unexpected overview prefs/bundles: %+v err=%v", ov, err)
+	}
+
+	// Delete bundle via DELETE /model-bundles
+	recDel := httptest.NewRecorder()
+	hp.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/model-bundles?id="+bResp.Bundles[0].ID, nil))
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("DELETE /model-bundles failed: %d %s", recDel.Code, recDel.Body.String())
+	}
+	if len(p.models.ListBundles()) != 0 {
+		t.Fatalf("expected 0 bundles after delete")
 	}
 }

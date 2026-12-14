@@ -391,10 +391,118 @@
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
-      transition: background 120ms ease;
+      transition: background 120ms ease, box-shadow 120ms ease;
     }
     .model-chip:hover { background: var(--soft-hover); }
     .model-chip input { width: 14px; height: 14px; padding: 0; margin: 0; accent-color: var(--accent); }
+    .bundle-chip {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .bundle-chip:hover { background: rgba(25, 118, 210, 0.18); }
+
+    /* 模型组合包管理区 */
+    .bundle-section {
+      background: var(--bg);
+      border-radius: 14px;
+      padding: 13px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .bundle-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      gap: 10px;
+    }
+    .bundle-card {
+      background: var(--surface);
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
+    .bundle-members {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .modal-model-list {
+      max-height: 240px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 4px 2px;
+    }
+    .modal-model-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: var(--bg);
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .modal-model-item:hover { background: var(--soft-hover); }
+    .modal-model-item input { width: 15px; height: 15px; padding: 0; margin: 0; accent-color: var(--accent); flex: 0 0 auto; }
+
+    /* 画廊显式切换开关胶囊 */
+    .switch-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 999px;
+      background: var(--bg);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+      transition: background 150ms ease, color 150ms ease;
+    }
+    .switch-pill.is-on {
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+    .switch-pill input {
+      position: absolute;
+      opacity: 0;
+      width: 1px;
+      height: 1px;
+      pointer-events: none;
+    }
+    .switch-track {
+      width: 28px;
+      height: 16px;
+      border-radius: 999px;
+      background: #cbd5e1;
+      position: relative;
+      flex: 0 0 auto;
+      transition: background 150ms ease;
+    }
+    .switch-track::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 12px;
+      height: 12px;
+      border-radius: 999px;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
+      transition: transform 150ms ease;
+    }
+    .switch-pill.is-on .switch-track { background: var(--ok); }
+    .switch-pill.is-on .switch-track::after { transform: translateX(12px); }
 
     /* 标签胶囊 */
     .pill {
@@ -913,11 +1021,18 @@
         <!-- 当前选中算力固定高度速览卡 -->
         <div id="hwSpecCard" class="hw-summary-card"></div>
 
-        <!-- 开机模型勾选 -->
-        <div>
-          <div class="row" style="margin-bottom:8px;">
-            <span class="sub" style="font-weight:700;">开机拉取模型（空选则按 Profile 默认）：</span>
+        <!-- 开机模型与组合包勾选 -->
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <div class="row">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="sub" style="font-weight:700;">开机并发拉取模型（支持组合包一键选或单选）：</span>
+              <span class="pill" id="launchModelSummary">按 Profile 默认</span>
+            </div>
             <button type="button" class="btn btn-ghost" id="btnGoModels">管理模型库 →</button>
+          </div>
+          <div id="bundleLaunchBlock" style="display:none;flex-direction:column;gap:6px;">
+            <span class="sub" style="font-size:11.5px;font-weight:700;">模型组合包</span>
+            <div id="bundleCheckList" class="model-checks"></div>
           </div>
           <div id="modelCheckList" class="model-checks"></div>
         </div>
@@ -979,6 +1094,11 @@
             <span class="sub" id="gallerySummaryText">共 0 张图片 · 点击任意图片进入黑底自由缩放预览</span>
           </div>
           <div class="actions">
+            <label class="switch-pill is-on" id="autoSyncWrap" title="开启时自动从云端 ComfyUI 拉图到本画廊；关闭后运行期与停机前均不自动拉图（避免与外部 API 客户端重复保存）">
+              <input type="checkbox" id="chkAutoSyncOutputs" checked />
+              <span class="switch-track"></span>
+              <span id="autoSyncLabel">自动拉图同步</span>
+            </label>
             <input id="inpGallerySearch" class="gallery-search" placeholder="搜索文件名..." />
             <div class="sub-tabs" id="gallerySizeBar">
               <button type="button" class="sub-tab" data-gsize="size-sm">紧凑</button>
@@ -1041,20 +1161,39 @@
             </div>
           </div>
 
-          <div style="background:var(--bg);padding:14px 16px;border-radius:14px;display:grid;grid-template-columns:minmax(160px,1fr) 150px minmax(220px,1.8fr) auto;gap:10px;align-items:end;">
-            <label class="field">模型文件名<input id="mFilename" placeholder="例如 model_v1.safetensors" /></label>
-            <label class="field">存放子目录
-              <select id="mSubdir">
-                <option value="checkpoints">checkpoints</option>
-                <option value="loras">loras</option>
-                <option value="vae">vae</option>
-                <option value="controlnet">controlnet</option>
-                <option value="clip">clip</option>
-              </select>
+          <div style="background:var(--bg);padding:14px 16px;border-radius:14px;display:grid;grid-template-columns:minmax(160px,1fr) minmax(170px,0.95fr) minmax(220px,1.7fr) auto;gap:10px;align-items:end;">
+            <label class="field">模型文件名<input id="mFilename" placeholder="例如 model_v1.safetensors" style="background:var(--surface);" /></label>
+            <label class="field">存放子目录（自由填写）
+              <input id="mSubdir" list="subdirSuggestions" value="checkpoints" placeholder="如 diffusion_models / text_encoders" style="background:var(--surface);" />
+              <datalist id="subdirSuggestions">
+                <option value="checkpoints"></option>
+                <option value="diffusion_models"></option>
+                <option value="text_encoders"></option>
+                <option value="vae"></option>
+                <option value="loras"></option>
+                <option value="controlnet"></option>
+                <option value="clip"></option>
+                <option value="clip_vision"></option>
+                <option value="upscale_models"></option>
+                <option value="embeddings"></option>
+                <option value="unet"></option>
+              </datalist>
             </label>
-            <label class="field">下载直链（HuggingFace / HTTP）<input id="mUrl" placeholder="https://huggingface.co/.../resolve/main/..." /></label>
+            <label class="field">下载直链（HuggingFace / HTTP）<input id="mUrl" placeholder="https://huggingface.co/.../resolve/main/..." style="background:var(--surface);" /></label>
             <button type="button" class="btn btn-primary" id="btnAddModel" style="height:38px;">添加模型</button>
           </div>
+
+          <div class="bundle-section">
+            <div class="row">
+              <div>
+                <strong style="font-size:13px;">模型组合包（开机一键多文件并发拉取）</strong>
+                <div class="sub">把同一套架构所需的多个权重（如主模型 + 文本编码器 + VAE）打成组合包，开机勾选一次即可并发拉齐。</div>
+              </div>
+              <button type="button" class="btn" id="btnOpenBundleModal">+ 新建组合包</button>
+            </div>
+            <div id="bundlesContainer"></div>
+          </div>
+
           <div id="modelsTable"></div>
         </div>
 
@@ -1170,6 +1309,34 @@
     <div class="row" style="justify-content:flex-end;">
       <button type="button" class="btn" id="btnCancelEditModal">取消</button>
       <button type="button" class="btn btn-primary" id="btnSaveEditAccount">保存修改</button>
+    </div>
+  </div>
+</div>
+
+<!-- 新建 / 编辑模型组合包弹窗 -->
+<div id="bundleModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="编辑模型组合包">
+  <div class="modal-card" style="max-width:520px;">
+    <div class="row">
+      <div>
+        <h2 id="bundleModalTitle">新建模型组合包</h2>
+        <div class="sub">自由勾选需要随该组合包一并开机并发拉取的权重文件</div>
+      </div>
+      <button type="button" class="btn" id="btnCloseBundleModal">关闭</button>
+    </div>
+    <input type="hidden" id="inpBundleId" />
+    <label class="field">组合包名称
+      <input id="inpBundleName" placeholder="例如：某模型完整套件" />
+    </label>
+    <label class="field">备注说明（可选）
+      <input id="inpBundleDesc" placeholder="例如：主权重 + 文本编码器 + VAE" />
+    </label>
+    <div style="display:flex;flex-direction:column;gap:6px;">
+      <span class="sub" style="font-weight:700;">包含的模型文件（从私有模型库勾选）：</span>
+      <div id="bundleModalModelList" class="modal-model-list"></div>
+    </div>
+    <div class="row" style="justify-content:flex-end;">
+      <button type="button" class="btn" id="btnCancelBundleModal">取消</button>
+      <button type="button" class="btn btn-primary" id="btnSaveBundle">保存组合包</button>
     </div>
   </div>
 </div>
@@ -1688,22 +1855,124 @@
     }
   }
 
+  let launchSelectionsInitialized = false;
+
+  function isAutoSyncEnabled() {
+    if (!overview || !overview.prefs || typeof overview.prefs.auto_sync_outputs !== "boolean") {
+      return true;
+    }
+    return overview.prefs.auto_sync_outputs;
+  }
+
+  function renderPrefs() {
+    const enabled = isAutoSyncEnabled();
+    const chk = document.getElementById("chkAutoSyncOutputs");
+    const wrap = document.getElementById("autoSyncWrap");
+    const lbl = document.getElementById("autoSyncLabel");
+    if (chk) chk.checked = enabled;
+    if (wrap) wrap.classList.toggle("is-on", enabled);
+    if (lbl) lbl.textContent = enabled ? "自动拉图同步：开" : "自动拉图同步：关";
+  }
+
+  function updateLaunchModelSummary() {
+    const badge = document.getElementById("launchModelSummary");
+    if (!badge || !overview) return;
+    const bundles = overview.model_bundles || [];
+    const checkedBundles = new Set(Array.from(document.querySelectorAll('#bundleCheckList input:checked')).map(i => i.value));
+    const checkedModels = Array.from(document.querySelectorAll('#modelCheckList input:checked')).map(i => i.value);
+    const unique = new Set();
+    for (const b of bundles) {
+      if (checkedBundles.has(b.id)) {
+        for (const fn of (b.models || [])) unique.add(String(fn).toLowerCase());
+      }
+    }
+    for (const fn of checkedModels) unique.add(String(fn).toLowerCase());
+    if (unique.size === 0) {
+      badge.className = "pill";
+      badge.textContent = "未勾选 · 按 Profile 默认";
+    } else {
+      badge.className = "pill pill-accent";
+      badge.textContent = `已选 ${unique.size} 个文件 · 并发拉取`;
+    }
+  }
+
   function renderModels() {
     if (!overview) return;
     const models = overview.models || [];
-    const checked = new Set(Array.from(document.querySelectorAll('#modelCheckList input:checked')).map(i => i.value));
-    const useDefaults = checked.size === 0;
-    document.getElementById("modelCheckList").innerHTML = models.length === 0
+    const bundles = overview.model_bundles || [];
+    const modelMap = new Map(models.map(m => [String(m.filename || "").toLowerCase(), m]));
+
+    const prevCheckedBundles = new Set(Array.from(document.querySelectorAll('#bundleCheckList input:checked')).map(i => i.value));
+    const prevCheckedModels = new Set(Array.from(document.querySelectorAll('#modelCheckList input:checked')).map(i => i.value));
+    const useDefaults = !launchSelectionsInitialized && prevCheckedBundles.size === 0 && prevCheckedModels.size === 0;
+    launchSelectionsInitialized = true;
+
+    const bundleBlock = document.getElementById("bundleLaunchBlock");
+    const bundleCheckList = document.getElementById("bundleCheckList");
+    if (bundles.length > 0) {
+      bundleBlock.style.display = "flex";
+      bundleCheckList.innerHTML = bundles.map(b => {
+        const isChk = prevCheckedBundles.has(b.id);
+        const count = (b.models || []).length;
+        const tip = (b.description ? b.description + " · " : "") + (b.models || []).join(", ");
+        return `<label class="model-chip bundle-chip" title="${esc(tip)}"><input type="checkbox" value="${esc(b.id)}" ${isChk ? "checked" : ""}/><span>${esc(b.name)}</span><span class="pill" style="background:rgba(255,255,255,0.75);color:var(--accent);">${count} 件</span></label>`;
+      }).join("");
+      bundleCheckList.querySelectorAll("input").forEach(inp => inp.addEventListener("change", updateLaunchModelSummary));
+    } else {
+      bundleBlock.style.display = "none";
+      bundleCheckList.innerHTML = "";
+    }
+
+    const modelCheckList = document.getElementById("modelCheckList");
+    modelCheckList.innerHTML = models.length === 0
       ? `<span class="sub">暂无模型，点击右上方「管理模型库 →」添加</span>`
       : models.map(m => {
-          const isChk = useDefaults ? !!m.default : checked.has(m.filename);
+          const isChk = useDefaults ? !!m.default : prevCheckedModels.has(m.filename);
           return `<label class="model-chip"><input type="checkbox" value="${esc(m.filename)}" ${isChk ? "checked" : ""}/><span>${esc(m.filename)}</span><span class="pill">${esc(m.subdir)}</span></label>`;
         }).join("");
+    modelCheckList.querySelectorAll("input").forEach(inp => inp.addEventListener("change", updateLaunchModelSummary));
+    updateLaunchModelSummary();
+
+    const bundlesBox = document.getElementById("bundlesContainer");
+    if (bundles.length === 0) {
+      bundlesBox.innerHTML = `<div class="sub">尚未创建组合包。先在上方把各组件权重加入模型库，再点击「+ 新建组合包」打包成一键开机套餐。</div>`;
+    } else {
+      bundlesBox.innerHTML = `<div class="bundle-grid">` + bundles.map(b => {
+        const members = (b.models || []).map(fn => {
+          const matched = modelMap.get(String(fn).toLowerCase());
+          const subTag = matched ? `<span style="opacity:0.7;margin-left:4px;">${esc(matched.subdir)}</span>` : `<span style="color:var(--warn);margin-left:4px;">已移除</span>`;
+          return `<span class="pill">${esc(fn)}${subTag}</span>`;
+        }).join("");
+        return `<div class="bundle-card">
+          <div class="row" style="align-items:flex-start;">
+            <div style="min-width:0;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong style="font-size:13.5px;">${esc(b.name)}</strong>
+                <span class="pill pill-accent">${(b.models || []).length} 个文件</span>
+              </div>
+              ${b.description ? `<div class="sub" style="margin-top:2px;">${esc(b.description)}</div>` : ""}
+            </div>
+            <div class="actions">
+              <button type="button" class="btn btn-ghost" data-edit-bundle="${esc(b.id)}">编辑</button>
+              <button type="button" class="btn btn-danger-soft" data-del-bundle="${esc(b.id)}" data-del-bundle-name="${esc(b.name)}" style="padding:4px 10px;font-size:11.5px;">删除</button>
+            </div>
+          </div>
+          <div class="bundle-members">${members}</div>
+        </div>`;
+      }).join("") + `</div>`;
+      bundlesBox.querySelectorAll("[data-edit-bundle]").forEach(btn => btn.addEventListener("click", () => {
+        const target = bundles.find(x => x.id === btn.getAttribute("data-edit-bundle"));
+        if (target) openBundleModal(target);
+      }));
+      bundlesBox.querySelectorAll("[data-del-bundle]").forEach(btn => btn.addEventListener("click", () => {
+        removeBundle(btn.getAttribute("data-del-bundle"), btn.getAttribute("data-del-bundle-name"));
+      }));
+    }
 
     const mt = document.getElementById("modelsTable");
     mt.innerHTML = models.length === 0
-      ? `<div class="empty-state"><div class="empty-title">私有模型库为空</div><div class="sub">在上方填入 HuggingFace 或直链地址即可添加开机按需拉取模型</div></div>`
-      : `<table><thead><tr><th>文件名</th><th>子目录</th><th>下载源</th><th>操作</th></tr></thead><tbody>` +
+      ? `<div class="empty-state"><div class="empty-title">私有模型库为空</div><div class="sub">在上方填入 HuggingFace 或直链地址，并自由填写目标子目录（如 diffusion_models / text_encoders / vae / checkpoints）即可添加</div></div>`
+      : `<table><thead><tr><th>文件名</th><th>存放子目录</th><th>下载源</th><th>操作</th></tr></thead><tbody>` +
         models.map(m => `<tr>
           <td><strong>${esc(m.filename)}</strong></td>
           <td class="nowrap"><span class="pill">${esc(m.subdir)}</span></td>
@@ -1821,13 +2090,17 @@
     if (!overview) return;
     const allOuts = overview.outputs || [];
     const list = filteredOutputs();
+    const syncHint = isAutoSyncEnabled() ? "自动拉图已开启" : "自动拉图已手动关闭";
     document.getElementById("gallerySummaryText").textContent = galleryQuery
-      ? `筛选出 ${list.length} / ${allOuts.length} 张 · 点击图片进入黑底自由缩放预览`
-      : `共 ${allOuts.length} 张图片 · 点击任意图片进入黑底自由缩放预览`;
+      ? `筛选出 ${list.length} / ${allOuts.length} 张 · ${syncHint}`
+      : `共 ${allOuts.length} 张图片 · ${syncHint} · 点击任意图片进入黑底预览`;
 
     const gal = document.getElementById("galleryContainer");
     if (list.length === 0) {
-      gal.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><div class="empty-title">${allOuts.length === 0 ? "本地成品目录暂无图片" : "没有匹配该关键词的图片"}</div><div class="sub">出图或点击右上角「拉取加密抢救图」后会自动同步到此处。</div></div>`;
+      const emptySub = isAutoSyncEnabled()
+        ? "出图或点击右上角「拉取加密抢救图」后会自动同步到此处。"
+        : "当前已手动关闭自动拉图同步；可开启右上角开关自动拉取，或点击「拉取加密抢救图」。";
+      gal.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><div class="empty-title">${allOuts.length === 0 ? "本地成品目录暂无图片" : "没有匹配该关键词的图片"}</div><div class="sub">${emptySub}</div></div>`;
       return;
     }
 
@@ -2025,6 +2298,10 @@
         closeEditAccountModal();
         return;
       }
+      if (document.getElementById("bundleModal").classList.contains("open")) {
+        closeBundleModal();
+        return;
+      }
     }
     if (!lb.open) return;
     if (e.key === "Escape") closeLightbox();
@@ -2048,6 +2325,7 @@
     renderHardwareSelectAndTable();
     renderProfileAndVersions();
     renderCredentials();
+    renderPrefs();
     renderModels();
     renderInstances();
     renderDrive();
@@ -2076,6 +2354,9 @@
         renderModels();
       } else if (scope === "credentials") {
         renderCredentials();
+      } else if (scope === "prefs") {
+        renderPrefs();
+        renderGallery();
       } else if (scope === "usage") {
         renderTelemetry();
         renderAccounts();
@@ -2269,6 +2550,7 @@
     btn.disabled = true;
     showToast("正在分配 Colab 算力并启动 ComfyUI，可在「账本与日志」查看实时进度...");
     try {
+      const selectedBundles = Array.from(document.querySelectorAll('#bundleCheckList input:checked')).map(i => i.value);
       const selected = Array.from(document.querySelectorAll('#modelCheckList input:checked')).map(i => i.value);
       const portRaw = parseInt(document.getElementById("inpPort").value, 10);
       await apiFetch(apiBase + "/instances/start", {
@@ -2282,6 +2564,7 @@
           profile: document.getElementById("selProfile").value,
           version: document.getElementById("selVersion").value,
           local_port: Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 0,
+          selected_bundles: selectedBundles,
           selected_models: selected,
         }),
       });
@@ -2295,7 +2578,7 @@
   }
 
   async function stopInstance(id) {
-    showToast(`正在扫尾拉图并释放实例 ${id}...`);
+    showToast(isAutoSyncEnabled() ? `正在扫尾拉图并释放实例 ${id}...` : `自动拉图已关闭，正在直接释放实例 ${id}...`);
     try {
       await apiFetch(apiBase + "/instances/stop", {
         method: "POST",
@@ -2306,6 +2589,72 @@
       await loadOverview("instances");
     } catch (e) {
       showToast("停止失败：" + e.message, true);
+    }
+  }
+
+  function openBundleModal(bundle = null) {
+    const models = (overview && overview.models) || [];
+    const selectedSet = new Set((bundle && bundle.models ? bundle.models : []).map(fn => String(fn).toLowerCase()));
+    document.getElementById("bundleModalTitle").textContent = bundle ? "编辑模型组合包" : "新建模型组合包";
+    document.getElementById("inpBundleId").value = bundle ? (bundle.id || "") : "";
+    document.getElementById("inpBundleName").value = bundle ? (bundle.name || "") : "";
+    document.getElementById("inpBundleDesc").value = bundle ? (bundle.description || "") : "";
+    const listBox = document.getElementById("bundleModalModelList");
+    if (models.length === 0) {
+      listBox.innerHTML = `<div class="sub">模型库暂无模型，请先在模型库中添加权重文件。</div>`;
+    } else {
+      listBox.innerHTML = models.map(m => {
+        const chk = selectedSet.has(String(m.filename || "").toLowerCase());
+        return `<label class="modal-model-item">
+          <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <input type="checkbox" value="${esc(m.filename)}" ${chk ? "checked" : ""} />
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(m.filename)}</span>
+          </span>
+          <span class="pill">${esc(m.subdir)}</span>
+        </label>`;
+      }).join("");
+    }
+    document.getElementById("bundleModal").classList.add("open");
+  }
+
+  function closeBundleModal() {
+    document.getElementById("bundleModal").classList.remove("open");
+  }
+
+  async function saveBundle() {
+    const id = document.getElementById("inpBundleId").value.trim();
+    const name = document.getElementById("inpBundleName").value.trim();
+    const description = document.getElementById("inpBundleDesc").value.trim();
+    const models = Array.from(document.querySelectorAll('#bundleModalModelList input:checked')).map(i => i.value);
+    if (!name) {
+      showToast("请填写组合包名称", true);
+      return;
+    }
+    if (models.length === 0) {
+      showToast("请至少勾选 1 个模型文件", true);
+      return;
+    }
+    try {
+      await apiFetch(apiBase + "/model-bundles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, name, description, models }),
+      });
+      closeBundleModal();
+      showToast(id ? `已更新组合包「${name}」` : `已创建组合包「${name}」`);
+      await loadOverview("models");
+    } catch (e) {
+      showToast("保存组合包失败：" + e.message, true);
+    }
+  }
+
+  async function removeBundle(id, name) {
+    try {
+      await apiFetch(`${apiBase}/model-bundles?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+      showToast(`已删除组合包「${name || id}」`);
+      await loadOverview("models");
+    } catch (e) {
+      showToast("删除组合包失败：" + e.message, true);
     }
   }
 
@@ -2429,7 +2778,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           filename: document.getElementById("mFilename").value.trim(),
-          subdir: document.getElementById("mSubdir").value,
+          subdir: document.getElementById("mSubdir").value.trim() || "checkpoints",
           url: document.getElementById("mUrl").value.trim(),
           profile: document.getElementById("selProfile").value,
           default: true,
@@ -2441,6 +2790,33 @@
       await loadOverview("models");
     } catch (e) {
       showToast("添加失败：" + e.message, true);
+    }
+  });
+
+  document.getElementById("btnOpenBundleModal").addEventListener("click", () => openBundleModal(null));
+  document.getElementById("btnCloseBundleModal").addEventListener("click", closeBundleModal);
+  document.getElementById("btnCancelBundleModal").addEventListener("click", closeBundleModal);
+  document.getElementById("btnSaveBundle").addEventListener("click", saveBundle);
+  document.getElementById("bundleModal").addEventListener("click", e => {
+    if (e.target === document.getElementById("bundleModal")) closeBundleModal();
+  });
+
+  document.getElementById("chkAutoSyncOutputs").addEventListener("change", async e => {
+    const nextVal = !!e.target.checked;
+    try {
+      const updated = await apiFetch(apiBase + "/prefs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto_sync_outputs: nextVal }),
+      });
+      if (overview) overview.prefs = updated;
+      renderPrefs();
+      renderGallery();
+      showToast(nextVal ? "已开启自动拉图同步。" : "已关闭自动拉图同步：运行期与停机前均不自动拉图。");
+    } catch (err) {
+      e.target.checked = !nextVal;
+      renderPrefs();
+      showToast("更新拉图开关失败：" + err.message, true);
     }
   });
 
