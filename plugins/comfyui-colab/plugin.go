@@ -48,14 +48,19 @@ type runningInstance struct {
 	lastError      string
 	startBalance   *float64
 	hourlyRate     float64
-	tunnelCancel   context.CancelFunc
-	tunnelAlive    bool
-	bootCancel     context.CancelFunc
-	stopRequested  bool
-	startWaitCh    chan struct{}
-	startErr       error
-	syncMu         sync.Mutex
-	syncedKeys     map[string]struct{}
+	tunnelCancel    context.CancelFunc
+	tunnelAlive     bool
+	bootCancel      context.CancelFunc
+	runtimeCtx      context.Context
+	runtimeCancel   context.CancelFunc
+	stopRequested   bool
+	startWaitCh     chan struct{}
+	startErr        error
+	downloads       map[string]*ModelDownloadProgress
+	dlQueue         [][]comfyui.ModelSource
+	dlWorkerRunning bool
+	syncMu          sync.Mutex
+	syncedKeys      map[string]struct{}
 }
 
 // Plugin is the thin vertical scenario assembly composing modules/colab + modules/comfyui.
@@ -76,9 +81,10 @@ type Plugin struct {
 	mu              sync.Mutex
 	instances       map[string]*runningInstance
 	nextSeq         int
-	lifecycleCtx    context.Context
-	lifecycleCancel context.CancelFunc
-	bootOverride    func(ctx context.Context, inst *runningInstance, profName string, profCfg comfyui.ProfileOptions, params StartParams) (string, *float64, float64, error)
+	lifecycleCtx      context.Context
+	lifecycleCancel   context.CancelFunc
+	bootOverride      func(ctx context.Context, inst *runningInstance, profName string, profCfg comfyui.ProfileOptions, params StartParams) (string, *float64, float64, error)
+	modelPullOverride func(ctx context.Context, inst *runningInstance, batch []comfyui.ModelSource, emit func(ModelDownloadProgress)) error
 }
 
 func Factory(id string, raw map[string]any) (plugin.ScenarioPlugin, error) {
@@ -117,7 +123,7 @@ func (p *Plugin) Manifest() plugin.PluginManifest {
 		Version:     protocol.ServerVersion,
 		Description: "一站式 Google Colab 算力部署 ComfyUI 场景插件（多账号并发隔离账号池、全档位 GPU/TPU/CPU 参数可选、余额账本、Drive 整合包、多模型勾选、多实例并发与断网加密抢救）",
 		Tags:        []string{"Colab 多账号", "Colab GPU/TPU", "ComfyUI", "Drive 整合包", "加密抢救", "多实例"},
-		Actions:     []string{"generate", "run-workflow", "usage", "rescue", "drive-scan", "build-assets"},
+		Actions:     []string{"generate", "run-workflow", "usage", "rescue", "drive-scan", "build-assets", "pull-models"},
 	}
 }
 
@@ -297,8 +303,9 @@ type richInstanceView struct {
 	HighMem            bool     `json:"high_mem,omitempty"`
 	Region             string   `json:"region,omitempty"`
 	RegionLabel        string   `json:"region_label,omitempty"`
-	SelectedModels     []string `json:"selected_models,omitempty"`
-	LocalURL           string   `json:"local_url"`
+	SelectedModels     []string                `json:"selected_models,omitempty"`
+	ModelDownloads     []ModelDownloadProgress `json:"model_downloads,omitempty"`
+	LocalURL           string                  `json:"local_url"`
 	LocalPort          int      `json:"local_port"`
 	TunnelAlive        bool     `json:"tunnel_alive"`
 	StartedAt          string   `json:"started_at,omitempty"`
@@ -349,6 +356,7 @@ func (p *Plugin) richInstances() []richInstanceView {
 			Region:             inst.region,
 			RegionLabel:        inst.regionLabel,
 			SelectedModels:     append([]string(nil), inst.selectedModels...),
+			ModelDownloads:     snapshotDownloadsLocked(inst),
 			LocalURL:           inst.localURL,
 			LocalPort:          inst.localPort,
 			TunnelAlive:        inst.tunnelAlive,
@@ -739,10 +747,11 @@ func (p *Plugin) beginStart(req protocol.StartRequest) (protocol.InstanceSummary
 		sessionName = sanitizeSessionName(p.opts.SessionName + "-" + instID)
 	}
 
-	_, _, resolvedNames := p.models.ResolveBundlesAndModels(profCfg, params.SelectedBundles, params.SelectedModels)
+	initialModels, _, resolvedNames := p.models.ResolveBundlesAndModels(profCfg, params.SelectedBundles, params.SelectedModels)
 
 	waitCh := make(chan struct{})
 	bootCtx, bootCancel := context.WithCancel(p.baseLifecycleContext())
+	rtCtx, rtCancel := context.WithCancel(p.baseLifecycleContext())
 	inst = &runningInstance{
 		id:             instID,
 		sessionName:    sessionName,
@@ -758,7 +767,10 @@ func (p *Plugin) beginStart(req protocol.StartRequest) (protocol.InstanceSummary
 		localURL:       localURL,
 		localPort:      port,
 		bootCancel:     bootCancel,
+		runtimeCtx:     rtCtx,
+		runtimeCancel:  rtCancel,
 		startWaitCh:    waitCh,
+		downloads:      make(map[string]*ModelDownloadProgress),
 		syncedKeys:     make(map[string]struct{}),
 	}
 	p.instances[instID] = inst
@@ -766,7 +778,7 @@ func (p *Plugin) beginStart(req protocol.StartRequest) (protocol.InstanceSummary
 
 	p.notifyChanged()
 
-	go p.finishBootAsync(bootCtx, bootCancel, inst, accMeta, profName, profCfg, params, resolvedNames)
+	go p.finishBootAsync(bootCtx, bootCancel, inst, accMeta, profName, profCfg, params, resolvedNames, initialModels)
 	return p.toInstanceSummary(inst), inst, waitCh, nil
 }
 
@@ -779,6 +791,7 @@ func (p *Plugin) finishBootAsync(
 	profCfg comfyui.ProfileOptions,
 	params StartParams,
 	resolvedNames []string,
+	initialModels []comfyui.ModelSource,
 ) {
 	defer bootCancel()
 
@@ -862,6 +875,13 @@ func (p *Plugin) finishBootAsync(
 		HourlyRate:     ptrIfPos(rate),
 	})
 	p.notifyChanged()
+
+	// Decoupled background model pull: launch selected model downloads AFTER ComfyUI is already ready.
+	if !params.SkipAssets && len(initialModels) > 0 {
+		if _, err := p.EnqueueModelDownloads(instID, initialModels); err != nil {
+			p.emitLog(instID, "[models]", fmt.Sprintf("enqueue initial model downloads failed: %v", err))
+		}
+	}
 }
 
 func (p *Plugin) bootInstance(
@@ -923,12 +943,11 @@ func (p *Plugin) bootInstance(
 		return session, startBal, 0, fmt.Errorf("extract rescue crypt failed: %w", err)
 	}
 
-	models, activeCkpt, _ := p.models.ResolveBundlesAndModels(profCfg, params.SelectedBundles, params.SelectedModels)
+	_, activeCkpt, _ := p.models.ResolveBundlesAndModels(profCfg, params.SelectedBundles, params.SelectedModels)
 	bootCfg := map[string]any{
 		"drive_root":           p.effectiveDriveRoot(),
 		"profile":              profName,
 		"version":              strings.TrimSpace(params.Version),
-		"direct_models":        models,
 		"skip_models":          params.SkipAssets,
 		"remote_idle_seconds":  p.opts.RemoteIdleSeconds,
 		"remote_grace_seconds": p.opts.RemoteGraceSeconds,
@@ -1027,6 +1046,8 @@ func (p *Plugin) stopOneInstance(_ context.Context, inst *runningInstance, reaso
 	inst.stopRequested = true
 	inst.state = protocol.StateStopping
 	bootCancel := inst.bootCancel
+	rtCancel := inst.runtimeCancel
+	inst.runtimeCancel = nil
 	waitCh := inst.startWaitCh
 	accountID := inst.accountID
 	sessionName := inst.sessionName
@@ -1034,6 +1055,10 @@ func (p *Plugin) stopOneInstance(_ context.Context, inst *runningInstance, reaso
 	startBal := inst.startBalance
 	rate := inst.hourlyRate
 	inst.mu.Unlock()
+
+	if rtCancel != nil {
+		rtCancel()
+	}
 
 	p.emitLog(inst.id, "[stop]", fmt.Sprintf("stopping instance (reason=%s)", reason))
 	p.notifyChanged()
@@ -1153,6 +1178,8 @@ func (p *Plugin) Invoke(ctx context.Context, action string, req protocol.ActionR
 		}
 		b, _ := json.Marshal(map[string]any{"status": "ok", "output": out})
 		return protocol.ActionResponse{PluginID: p.id, Action: "build-assets", DurationMs: time.Since(start).Milliseconds(), Data: b}, nil
+	case "pull-models":
+		return p.runPullModelsAction(req, start)
 	case "generate", "run-workflow":
 		return p.runGenerateAction(ctx, action, req, start)
 	default:
@@ -1384,8 +1411,14 @@ func (p *Plugin) watchdogTickAll(ctx context.Context) {
 		activeJobs := inst.activeJobs
 		inst.mu.Unlock()
 
-		busy := false
-		if localURL != "" {
+		busy := p.hasActiveModelDownloads(inst)
+		if busy {
+			inst.mu.Lock()
+			inst.lastActivityAt = time.Now()
+			lastAct = inst.lastActivityAt
+			inst.mu.Unlock()
+		}
+		if !busy && localURL != "" {
 			if b, err := comfyui.NewClient(localURL).QueueBusy(ctx); err == nil && b {
 				busy = true
 				inst.mu.Lock()
@@ -1531,6 +1564,7 @@ func (p *Plugin) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	if def, ok := p.accounts.Default(); ok {
 		defAccID = def.ID
 	}
+	outputs := comfyui.ListRecentOutputs(p.host.OutputDir, 0)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"plugin_id":          p.id,
 		"default_hardware":   p.opts.DefaultHardware,
@@ -1550,7 +1584,8 @@ func (p *Plugin) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		"credentials":        p.creds.Status(),
 		"prefs":              p.prefs.Get(),
 		"drive_cache":        p.driveCache.Load(),
-		"outputs":            comfyui.ListRecentOutputs(p.host.OutputDir, 40),
+		"outputs":            outputs,
+		"outputs_total":      len(outputs),
 	})
 }
 
@@ -2064,6 +2099,7 @@ func (p *Plugin) handleLedger(w http.ResponseWriter, r *http.Request) {
 func (p *Plugin) registerInstanceRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/instances/start", p.handleInstancesStart)
 	mux.HandleFunc("/instances/stop", p.handleInstancesStop)
+	mux.HandleFunc("/instances/models/pull", p.handleInstancesPullModels)
 }
 
 func (p *Plugin) handleInstancesStart(w http.ResponseWriter, r *http.Request) {

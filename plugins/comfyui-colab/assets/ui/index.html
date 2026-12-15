@@ -643,6 +643,75 @@
     }
     .bar { height: 5px; border-radius: 999px; background: #e2e8f0; overflow: hidden; }
     .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width 240ms ease; }
+    .dl-panel {
+      background: var(--surface);
+      border-radius: 12px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .dl-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .dl-list { display: flex; flex-direction: column; gap: 9px; }
+    .dl-item { display: flex; flex-direction: column; gap: 5px; }
+    .dl-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      min-width: 0;
+    }
+    .dl-item-name {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .dl-item-name .pill { flex-shrink: 0; }
+    .dl-item-name span.fn {
+      font-weight: 700;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .dl-item-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 11.5px;
+    }
+    .dl-item-stat {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      color: var(--muted);
+      font-size: 11.5px;
+    }
+    .dl-bar { height: 5px; border-radius: 999px; background: #e2e8f0; overflow: hidden; }
+    .dl-bar-fill { height: 100%; border-radius: 999px; background: var(--accent); transition: width 220ms ease; }
+    .dl-bar-fill.ok { background: var(--ok); }
+    .dl-bar-fill.err { background: var(--danger); }
+    .gallery-pager {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 14px 0 4px;
+    }
     .empty-state {
       flex: 1;
       min-height: 220px;
@@ -1110,6 +1179,7 @@
         </div>
         <div class="pane-scroll">
           <div id="galleryContainer" class="gallery size-md"></div>
+          <div id="galleryPager" class="gallery-pager" style="display:none;"></div>
         </div>
       </div>
     </section>
@@ -1331,6 +1401,48 @@
   </div>
 </div>
 
+<!-- 向运行中实例追加下载模型弹窗 -->
+<div id="pullModelsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="向运行中实例追加下载模型">
+  <div class="modal-card" style="max-width:600px;max-height:90vh;">
+    <div class="row" style="flex:0 0 auto;">
+      <div>
+        <h2>向运行中实例追加下载模型</h2>
+        <div class="sub" id="pullModelsTargetSub">模型将在后台异步并发拉取并实时回传进度，无需重启 ComfyUI</div>
+      </div>
+      <button type="button" class="btn" id="btnClosePullModelsModal">关闭</button>
+    </div>
+    <input type="hidden" id="inpPullInstId" />
+    <div style="flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:12px;">
+      <div class="modal-step-box" style="padding:12px 14px;gap:8px;">
+        <div class="modal-step-title">按模型组合包勾选</div>
+        <div id="pullModalBundleList" class="modal-model-list" style="max-height:140px;"></div>
+      </div>
+      <div class="modal-step-box" style="padding:12px 14px;gap:8px;">
+        <div class="modal-step-title">按私有模型库单选</div>
+        <div id="pullModalModelList" class="modal-model-list" style="max-height:180px;"></div>
+      </div>
+      <div class="modal-step-box" style="padding:12px 14px;gap:8px;">
+        <div class="modal-step-title">或临时追加一个直链模型（可选）</div>
+        <div class="form-grid-equal">
+          <label class="field">文件名
+            <input id="inpPullAdhocName" placeholder="例如 extra_lora.safetensors" style="background:var(--surface);" />
+          </label>
+          <label class="field">目标子目录
+            <input id="inpPullAdhocSubdir" list="subdirSuggestions" value="loras" placeholder="checkpoints / loras / vae" style="background:var(--surface);" />
+          </label>
+        </div>
+        <label class="field">直链 URL（HuggingFace / HTTPS）
+          <input id="inpPullAdhocUrl" placeholder="https://huggingface.co/.../resolve/main/..." style="background:var(--surface);" />
+        </label>
+      </div>
+    </div>
+    <div class="row" style="flex:0 0 auto;justify-content:flex-end;">
+      <button type="button" class="btn" id="btnCancelPullModelsModal">取消</button>
+      <button type="button" class="btn btn-primary" id="btnSubmitPullModels">下发后台下载</button>
+    </div>
+  </div>
+</div>
+
 <!-- 新建 / 编辑模型组合包弹窗 -->
 <div id="bundleModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="编辑模型组合包">
   <div class="modal-card" style="max-width:520px;">
@@ -1470,6 +1582,7 @@
   let activeView = "workbench";
   let hwSortMode = "perf";
   let galleryQuery = "";
+  let galleryVisibleCount = 60;
   let toastTimer = null;
   let oauthState = { flowId: "", authUrl: "" };
 
@@ -1620,6 +1733,7 @@
 
   document.getElementById("inpGallerySearch").addEventListener("input", e => {
     galleryQuery = e.target.value.trim().toLowerCase();
+    galleryVisibleCount = 60;
     renderGallery();
   });
 
@@ -2081,6 +2195,71 @@
     }
   }
 
+  function fmtModelDlStatus(st) {
+    switch (String(st || "").toLowerCase()) {
+      case "queued": return { text: "排队中", cls: "pill" };
+      case "downloading": return { text: "下载中", cls: "pill pill-accent" };
+      case "cached": return { text: "已缓存", cls: "pill pill-ok" };
+      case "done": return { text: "已就绪", cls: "pill pill-ok" };
+      case "failed": return { text: "失败", cls: "pill pill-danger" };
+      default: return { text: st || "处理中", cls: "pill" };
+    }
+  }
+
+  function renderModelDownloadsHtml(it) {
+    const list = it.model_downloads || [];
+    if (list.length === 0) return "";
+    const doneCnt = list.filter(d => d.status === "done" || d.status === "cached").length;
+    const activeCnt = list.filter(d => d.status === "queued" || d.status === "downloading").length;
+    const headerNote = activeCnt > 0
+      ? `后台异步下载中 · ${doneCnt}/${list.length} 已落位`
+      : `模型全部处理完成 · ${doneCnt}/${list.length} 已就绪（在 ComfyUI 按 R 刷新即可选用）`;
+    const rows = list.map(d => {
+      const badge = fmtModelDlStatus(d.status);
+      const pct = Math.max(0, Math.min(100, Number(d.percent || 0)));
+      const sizeText = d.total_bytes > 0
+        ? `${fmtSize(d.downloaded_bytes)} / ${fmtSize(d.total_bytes)}`
+        : (d.downloaded_bytes > 0 ? fmtSize(d.downloaded_bytes) : "");
+      const speedText = d.status === "downloading" && d.speed_mbps > 0 ? `${fmtFixed(d.speed_mbps, 1)} MB/s` : "";
+      const statParts = [];
+      if (d.status === "downloading") statParts.push(`${pct}%`);
+      if (sizeText) statParts.push(sizeText);
+      if (speedText) statParts.push(speedText);
+      const barCls = (d.status === "done" || d.status === "cached") ? "ok" : (d.status === "failed" ? "err" : "");
+      const retryBtn = d.status === "failed" && d.url
+        ? `<button type="button" class="btn btn-ghost" style="padding:2px 8px;font-size:11px;" data-retry-inst="${esc(it.id)}" data-retry-fn="${esc(d.filename)}" data-retry-sub="${esc(d.subdir)}" data-retry-url="${esc(d.url)}">重试</button>`
+        : "";
+      const errLine = d.status === "failed" && d.error
+        ? `<div class="sub" style="color:var(--danger);font-size:11px;">${esc(d.error)}</div>`
+        : "";
+      const metaLeft = statParts.length > 0
+        ? statParts.join(" · ")
+        : (d.status === "queued" ? "等待并发下载队列..." : (d.status === "cached" ? "远端已缓存" : (d.status === "done" ? "已完成并落位" : "")));
+      return `<div class="dl-item">
+        <div class="dl-item-top">
+          <div class="dl-item-name">
+            <span class="${badge.cls}">${esc(badge.text)}</span>
+            <span class="fn" title="${esc(d.subdir)}/${esc(d.filename)}">${esc(d.filename)}</span>
+          </div>
+          <span class="pill" style="flex-shrink:0;">${esc(d.subdir)}</span>
+        </div>
+        <div class="dl-bar"><div class="dl-bar-fill ${barCls}" style="width:${pct}%"></div></div>
+        <div class="dl-item-meta">
+          <span class="dl-item-stat">${esc(metaLeft)}</span>
+          ${retryBtn}
+        </div>
+        ${errLine}
+      </div>`;
+    }).join("");
+    return `<div class="dl-panel">
+      <div class="dl-head">
+        <strong>后台模型下载进度</strong>
+        <span class="sub">${esc(headerNote)}</span>
+      </div>
+      <div class="dl-list">${rows}</div>
+    </div>`;
+  }
+
   function renderInstances() {
     if (!overview) return;
     const insts = overview.instances || [];
@@ -2111,6 +2290,9 @@
               ? `<button type="button" class="btn btn-primary" data-open="${esc(it.local_url)}">打开 ComfyUI</button>`
               : `<button type="button" class="btn" disabled title="实例正在准备中，就绪后自动开放打开">${isStopping ? "正在退卡..." : "启动准备中..."}</button>`)
           : "";
+        const pullBtn = isReady
+          ? `<button type="button" class="btn" data-pull-models="${esc(it.id)}">追加下载模型</button>`
+          : "";
         return `<div class="inst-card">
           <div class="row">
             <div>
@@ -2127,14 +2309,26 @@
             </div>
             <div class="actions">
               ${openBtn}
+              ${pullBtn}
               <button type="button" class="btn btn-danger" data-stop="${esc(it.id)}">退卡停机</button>
             </div>
           </div>
+          ${renderModelDownloadsHtml(it)}
           <div class="bar"><div class="bar-fill" style="width:${pct}%"></div></div>
         </div>`;
       }).join("");
       instEl.querySelectorAll("[data-open]").forEach(btn => btn.addEventListener("click", () => openExternal(btn.getAttribute("data-open"))));
+      instEl.querySelectorAll("[data-pull-models]").forEach(btn => btn.addEventListener("click", () => openPullModelsModal(btn.getAttribute("data-pull-models"))));
       instEl.querySelectorAll("[data-stop]").forEach(btn => btn.addEventListener("click", () => stopInstance(btn.getAttribute("data-stop"))));
+      instEl.querySelectorAll("[data-retry-inst]").forEach(btn => btn.addEventListener("click", () => {
+        void submitRuntimeModelPull(btn.getAttribute("data-retry-inst"), {
+          models: [{
+            filename: btn.getAttribute("data-retry-fn"),
+            subdir: btn.getAttribute("data-retry-sub"),
+            url: btn.getAttribute("data-retry-url"),
+          }],
+        });
+      }));
     }
   }
 
@@ -2265,42 +2459,66 @@
     if (!overview) return;
     const allOuts = overview.outputs || [];
     const list = filteredOutputs();
+    const visible = list.slice(0, galleryVisibleCount);
     const syncHint = isAutoSyncEnabled() ? "自动拉图已开启" : "自动拉图已手动关闭";
     document.getElementById("gallerySummaryText").textContent = galleryQuery
-      ? `筛选出 ${list.length} / ${allOuts.length} 张 · ${syncHint}`
-      : `共 ${allOuts.length} 张图片 · ${syncHint} · 点击任意图片进入黑底预览`;
+      ? `筛选出 ${list.length} / ${allOuts.length} 张（已展示 ${visible.length} 张） · ${syncHint}`
+      : `共 ${allOuts.length} 张图片（已展示 ${visible.length} 张） · ${syncHint} · 点击任意图片进入黑底预览`;
 
     const gal = document.getElementById("galleryContainer");
+    const pager = document.getElementById("galleryPager");
     if (list.length === 0) {
       const emptySub = isAutoSyncEnabled()
         ? "出图或点击右上角「拉取加密抢救图」后会自动同步到此处。"
         : "当前已手动关闭自动拉图同步；可开启右上角开关自动拉取，或点击「拉取加密抢救图」。";
+      gal.setAttribute("data-sig", "");
       gal.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><div class="empty-title">${allOuts.length === 0 ? "本地成品目录暂无图片" : "没有匹配该关键词的图片"}</div><div class="sub">${emptySub}</div></div>`;
+      pager.style.display = "none";
+      pager.innerHTML = "";
       return;
     }
 
-    // 对比现有节点签名，相同时零重绘，避免已加载图片闪烁
-    const nextSig = list.map(o => `${o.filename}:${o.size_bytes || 0}`).join("|");
-    if (gal.getAttribute("data-sig") === nextSig) return;
-    gal.setAttribute("data-sig", nextSig);
+    // 对比现有可视节点签名，相同时零重绘，避免已加载图片闪烁
+    const nextSig = `${visible.length}/${list.length}:` + visible.map(o => `${o.filename}:${o.size_bytes || 0}`).join("|");
+    if (gal.getAttribute("data-sig") !== nextSig) {
+      gal.setAttribute("data-sig", nextSig);
+      gal.innerHTML = visible.map((o, idx) => {
+        const src = outputUrl(o.filename);
+        return `<div class="thumb" data-idx="${idx}" data-filename="${esc(o.filename)}">
+          <div class="thumb-img-wrap"><img loading="lazy" src="${src}" alt="${esc(o.filename)}" /></div>
+          <div class="thumb-meta">
+            <span class="thumb-name" title="${esc(o.filename)}">${esc(o.filename)}</span>
+            <span class="thumb-size">${fmtSize(o.size_bytes)}</span>
+          </div>
+        </div>`;
+      }).join("");
 
-    gal.innerHTML = list.map((o, idx) => {
-      const src = outputUrl(o.filename);
-      return `<div class="thumb" data-idx="${idx}" data-filename="${esc(o.filename)}">
-        <div class="thumb-img-wrap"><img loading="lazy" src="${src}" alt="${esc(o.filename)}" /></div>
-        <div class="thumb-meta">
-          <span class="thumb-name" title="${esc(o.filename)}">${esc(o.filename)}</span>
-          <span class="thumb-size">${fmtSize(o.size_bytes)}</span>
-        </div>
-      </div>`;
-    }).join("");
-
-    gal.querySelectorAll(".thumb").forEach(el => {
-      el.addEventListener("click", () => {
-        const idx = Number(el.getAttribute("data-idx") || 0);
-        openLightbox(filteredOutputs(), idx);
+      gal.querySelectorAll(".thumb").forEach(el => {
+        el.addEventListener("click", () => {
+          const idx = Number(el.getAttribute("data-idx") || 0);
+          openLightbox(filteredOutputs(), idx);
+        });
       });
-    });
+    }
+
+    const remaining = list.length - visible.length;
+    if (remaining > 0) {
+      pager.style.display = "flex";
+      pager.innerHTML = `
+        <button type="button" class="btn btn-primary" id="btnGalleryLoadMore">加载更多（剩余 ${remaining} 张）</button>
+        <button type="button" class="btn" id="btnGalleryLoadAll">显示全部 ${list.length} 张</button>`;
+      document.getElementById("btnGalleryLoadMore")?.addEventListener("click", () => {
+        galleryVisibleCount += 60;
+        renderGallery();
+      });
+      document.getElementById("btnGalleryLoadAll")?.addEventListener("click", () => {
+        galleryVisibleCount = list.length;
+        renderGallery();
+      });
+    } else {
+      pager.style.display = "none";
+      pager.innerHTML = "";
+    }
   }
 
   /* ================= 纯黑底自由缩放 + 拖拽平移灯箱 ================= */
@@ -2479,6 +2697,10 @@
       }
       if (document.getElementById("driveConfigModal").classList.contains("open")) {
         closeDriveConfigModal();
+        return;
+      }
+      if (document.getElementById("pullModelsModal").classList.contains("open")) {
+        closePullModelsModal();
         return;
       }
     }
@@ -2750,7 +2972,7 @@
       if (res && res.state === "ready") {
         showToast("ComfyUI 实例已在运行中，可直接打开！");
       } else {
-        showToast("已提交服务端后台开机（切换页面、刷新或最小化窗口均不会中断，就绪后自动通知）。");
+        showToast("已提交后台开机：ComfyUI 就绪后将立刻通知进入，勾选的模型随后在后台异步下载并展示进度。");
       }
     } catch (e) {
       showToast("提交启动失败：" + e.message, true);
@@ -3091,6 +3313,111 @@
     }
   });
 
+  function openPullModelsModal(instId) {
+    const bundles = (overview && overview.model_bundles) || [];
+    const models = (overview && overview.models) || [];
+    const inst = ((overview && overview.instances) || []).find(i => i.id === instId);
+    const doneSet = new Set(
+      ((inst && inst.model_downloads) || [])
+        .filter(d => d.status === "done" || d.status === "cached" || d.status === "downloading" || d.status === "queued")
+        .map(d => `${String(d.subdir || "").toLowerCase()}/${String(d.filename || "").toLowerCase()}`),
+    );
+    document.getElementById("inpPullInstId").value = instId || "";
+    document.getElementById("pullModelsTargetSub").textContent = `目标实例：${instId} · 后台异步下载并实时回传进度，下完后在 ComfyUI 按 R 刷新即可选用`;
+    document.getElementById("inpPullAdhocName").value = "";
+    document.getElementById("inpPullAdhocUrl").value = "";
+
+    const bBox = document.getElementById("pullModalBundleList");
+    bBox.innerHTML = bundles.length === 0
+      ? `<div class="sub">暂无模型组合包</div>`
+      : bundles.map(b => `<label class="modal-model-item">
+          <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <input type="checkbox" value="${esc(b.id)}" />
+            <span style="font-weight:700;">${esc(b.name)}</span>
+          </span>
+          <span class="pill">${(b.models || []).length} 件</span>
+        </label>`).join("");
+
+    const mBox = document.getElementById("pullModalModelList");
+    mBox.innerHTML = models.length === 0
+      ? `<div class="sub">模型库暂无模型，可使用下方临时直链下载。</div>`
+      : models.map(m => {
+          const key = `${String(m.subdir || "checkpoints").toLowerCase()}/${String(m.filename || "").toLowerCase()}`;
+          const already = doneSet.has(key);
+          return `<label class="modal-model-item">
+            <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <input type="checkbox" value="${esc(m.filename)}" ${already ? "disabled" : ""} />
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(m.filename)}</span>
+            </span>
+            <span class="pill ${already ? "pill-ok" : ""}">${already ? "已在队列/已就绪" : esc(m.subdir)}</span>
+          </label>`;
+        }).join("");
+
+    document.getElementById("pullModelsModal").classList.add("open");
+  }
+
+  function closePullModelsModal() {
+    document.getElementById("pullModelsModal").classList.remove("open");
+  }
+
+  async function submitRuntimeModelPull(instId, payload) {
+    try {
+      const res = await apiFetch(apiBase + "/instances/models/pull", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instance_id: instId, ...payload }),
+      });
+      if (overview && Array.isArray(overview.instances)) {
+        const target = overview.instances.find(i => i.id === res.instance_id);
+        if (target && Array.isArray(res.model_downloads)) {
+          target.model_downloads = res.model_downloads;
+          renderInstances();
+        }
+      }
+      const enq = (res.enqueued || []).length;
+      const skip = (res.skipped || []).length;
+      showToast(enq > 0
+        ? `已下发 ${enq} 个模型到后台异步下载${skip > 0 ? `（跳过 ${skip} 个已有项）` : ""}。`
+        : "所选模型均已在队列或已落位。");
+      return true;
+    } catch (e) {
+      showToast("追加下载模型失败：" + e.message, true);
+      return false;
+    }
+  }
+
+  document.getElementById("btnClosePullModelsModal").addEventListener("click", closePullModelsModal);
+  document.getElementById("btnCancelPullModelsModal").addEventListener("click", closePullModelsModal);
+  document.getElementById("pullModelsModal").addEventListener("click", e => {
+    if (e.target === document.getElementById("pullModelsModal")) closePullModelsModal();
+  });
+  document.getElementById("btnSubmitPullModels").addEventListener("click", async () => {
+    const instId = document.getElementById("inpPullInstId").value.trim();
+    const selectedBundles = Array.from(document.querySelectorAll('#pullModalBundleList input:checked')).map(i => i.value);
+    const selectedModels = Array.from(document.querySelectorAll('#pullModalModelList input:checked')).map(i => i.value);
+    const adhocName = document.getElementById("inpPullAdhocName").value.trim();
+    const adhocSubdir = document.getElementById("inpPullAdhocSubdir").value.trim() || "loras";
+    const adhocUrl = document.getElementById("inpPullAdhocUrl").value.trim();
+    const models = [];
+    if (adhocName || adhocUrl) {
+      if (!adhocName || !adhocUrl) {
+        showToast("临时直链下载需同时填写文件名与 URL", true);
+        return;
+      }
+      models.push({ filename: adhocName, subdir: adhocSubdir, url: adhocUrl });
+    }
+    if (selectedBundles.length === 0 && selectedModels.length === 0 && models.length === 0) {
+      showToast("请至少勾选一个组合包、模型或填写直链", true);
+      return;
+    }
+    const ok = await submitRuntimeModelPull(instId, {
+      selected_bundles: selectedBundles,
+      selected_models: selectedModels,
+      models,
+    });
+    if (ok) closePullModelsModal();
+  });
+
   document.getElementById("btnOpenBundleModal").addEventListener("click", () => openBundleModal(null));
   document.getElementById("btnCloseBundleModal").addEventListener("click", closeBundleModal);
   document.getElementById("btnCancelBundleModal").addEventListener("click", closeBundleModal);
@@ -3158,6 +3485,17 @@
             const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
             box.textContent = logs.join("\n");
             if (nearBottom) box.scrollTop = box.scrollHeight;
+          }
+        } else if (msg.type === "event" && msg.event === "models.progress" && msg.payload) {
+          const p = msg.payload;
+          if ((!p.plugin_id || p.plugin_id === pluginId) && overview && Array.isArray(overview.instances)) {
+            const target = overview.instances.find(i => i.id === p.instance_id);
+            if (target && Array.isArray(p.model_downloads)) {
+              target.model_downloads = p.model_downloads;
+              renderInstances();
+            } else {
+              void loadOverview("instances");
+            }
           }
         } else if (msg.type === "event" && msg.event === "artifact.synced") {
           void loadOverview("outputs");

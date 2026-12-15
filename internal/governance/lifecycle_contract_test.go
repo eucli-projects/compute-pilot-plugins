@@ -278,8 +278,9 @@ func TestStaticContract_PluginHandlersNeverUseRequestContext(t *testing.T) {
 		allViolations = append(allViolations, vStart...)
 
 		vDetached, dErr := findCallerCtxCouplingInDetachedMethods(path, nil, map[string]bool{
-			"stopOneInstance": true,
-			"runBuildAssets":  true,
+			"stopOneInstance":     true,
+			"runBuildAssets":      true,
+			"runPullModelsAction": true,
 		})
 		if dErr != nil {
 			return dErr
@@ -341,6 +342,11 @@ func TestStaticContract_PluginUIFollowsAsyncStartAndCleanlinessRules(t *testing.
 		{"启动准备中...", "must disable Open ComfyUI button while instance is still starting"},
 		{"instance.start_failed", "must subscribe to async backend startup failure events over WebSocket"},
 		{"instances.updated", "must refresh instance state live from WebSocket broadcasts"},
+		{"models.progress", "must subscribe to live per-model download progress updates over WebSocket"},
+		{"model_downloads", "must render per-model download progress bars on running instance cards"},
+		{"/instances/models/pull", "must support runtime on-demand model downloads for running instances"},
+		{"追加下载模型", "must expose runtime model-download action button on running instance cards"},
+		{"加载更多", "gallery must paginate smoothly instead of hard-capping outputs at 40"},
 		{"ws.onclose", "must auto-reconnect WebSocket if connection drops"},
 	}
 	for _, req := range mustContain {
@@ -429,5 +435,89 @@ func stopOneInstance(ctx context.Context) {
 }`
 	if v, err := findCallerCtxCouplingInDetachedMethods("bad4.go", badDetachedMethod, map[string]bool{"stopOneInstance": true}); err != nil || len(v) != 1 {
 		t.Fatalf("AST scanner FAILED to catch caller ctx coupling in stopOneInstance: v=%v err=%v", v, err)
+	}
+
+	badCappedGallery := `package bad
+func handleOverview() {
+	_ = comfyui.ListRecentOutputs(dir, 40)
+}`
+	if v, err := findHardCappedListRecentOutputs("bad5.go", badCappedGallery); err != nil || len(v) != 1 {
+		t.Fatalf("AST scanner FAILED to catch hardcoded ListRecentOutputs(..., 40) cap: v=%v err=%v", v, err)
+	}
+
+	badBlockingBootstrap := `def main():
+    f_models = pool.submit(pull_direct_models, direct_models, stage_root, 3)
+    staged_models = f_models.result()
+    start_comfyui()
+`
+	if v := findBlockingModelPullInBootstrap(badBlockingBootstrap); len(v) == 0 {
+		t.Fatalf("Python bootstrap contract FAILED to catch model download blocking before start_comfyui()")
+	}
+}
+
+// findHardCappedListRecentOutputs inspects Go AST and forbids passing a positive literal cap
+// (such as 40) to ListRecentOutputs inside overview handlers, preventing silent gallery truncation.
+func findHardCappedListRecentOutputs(filename string, src any) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, 0)
+	if err != nil {
+		return nil, err
+	}
+	var violations []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 2 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "ListRecentOutputs" {
+			return true
+		}
+		if lit, ok := call.Args[1].(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value != "0" {
+			pos := fset.Position(call.Pos())
+			violations = append(violations, fmt.Sprintf(
+				"%s:%d: ListRecentOutputs uses hardcoded cap %s — MUST pass 0 so gallery never silently truncates user images",
+				pos.Filename, pos.Line, lit.Value,
+			))
+		}
+		return true
+	})
+	return violations, nil
+}
+
+// findBlockingModelPullInBootstrap statically inspects bootstrap_comfy.py and forbids
+// downloading or awaiting direct_models before ComfyUI starts.
+func findBlockingModelPullInBootstrap(pySrc string) []string {
+	var violations []string
+	if strings.Contains(pySrc, "pull_direct_models") {
+		violations = append(violations, "bootstrap_comfy.py must NOT invoke pull_direct_models during boot — model downloads MUST run asynchronously AFTER ComfyUI is ready")
+	}
+	if strings.Contains(pySrc, "f_models.result()") {
+		violations = append(violations, "bootstrap_comfy.py must NOT block boot on f_models.result() before start_comfyui()")
+	}
+	return violations
+}
+
+func TestStaticContract_BootstrapNeverBlocksComfyStartOnModelDownloads(t *testing.T) {
+	root := repoRoot(t)
+	bootPath := filepath.Join(root, "modules", "comfyui", "assets", "bootstrap_comfy.py")
+	raw, err := os.ReadFile(bootPath)
+	if err != nil {
+		t.Fatalf("read bootstrap_comfy.py failed: %v", err)
+	}
+	if v := findBlockingModelPullInBootstrap(string(raw)); len(v) > 0 {
+		t.Fatalf("STATIC BOOT-DECOUPLING VIOLATION(S):\n  - %s", strings.Join(v, "\n  - "))
+	}
+}
+
+func TestStaticContract_OverviewNeverHardCapsOutputsToSmallLimit(t *testing.T) {
+	root := repoRoot(t)
+	pluginPath := filepath.Join(root, "plugins", "comfyui-colab", "plugin.go")
+	v, err := findHardCappedListRecentOutputs(pluginPath, nil)
+	if err != nil {
+		t.Fatalf("parse plugin.go failed: %v", err)
+	}
+	if len(v) > 0 {
+		t.Fatalf("STATIC GALLERY TRUNCATION VIOLATION(S):\n  - %s", strings.Join(v, "\n  - "))
 	}
 }
