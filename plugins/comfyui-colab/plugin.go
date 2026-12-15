@@ -37,6 +37,8 @@ type runningInstance struct {
 	version        string
 	hardware       string
 	highMem        bool
+	region         string
+	regionLabel    string
 	selectedModels []string
 	localURL       string
 	localPort      int
@@ -209,6 +211,10 @@ func (p *Plugin) toInstanceSummary(inst *runningInstance) protocol.InstanceSumma
 	ver := inst.version
 	hw := inst.hardware
 	highMem := inst.highMem
+	regionLabel := inst.regionLabel
+	if regionLabel == "" {
+		regionLabel = inst.region
+	}
 	localURL := inst.localURL
 	startedAt := inst.startedAt
 	lastAct := inst.lastActivityAt
@@ -242,6 +248,9 @@ func (p *Plugin) toInstanceSummary(inst *runningInstance) protocol.InstanceSumma
 	}
 	if highMem {
 		tags = append(tags, "高内存")
+	}
+	if regionLabel != "" {
+		tags = append(tags, regionLabel)
 	}
 	if prof != "" {
 		tags = append(tags, prof)
@@ -286,6 +295,8 @@ type richInstanceView struct {
 	Version            string   `json:"version,omitempty"`
 	Hardware           string   `json:"hardware"`
 	HighMem            bool     `json:"high_mem,omitempty"`
+	Region             string   `json:"region,omitempty"`
+	RegionLabel        string   `json:"region_label,omitempty"`
 	SelectedModels     []string `json:"selected_models,omitempty"`
 	LocalURL           string   `json:"local_url"`
 	LocalPort          int      `json:"local_port"`
@@ -335,6 +346,8 @@ func (p *Plugin) richInstances() []richInstanceView {
 			Version:            inst.version,
 			Hardware:           inst.hardware,
 			HighMem:            inst.highMem,
+			Region:             inst.region,
+			RegionLabel:        inst.regionLabel,
 			SelectedModels:     append([]string(nil), inst.selectedModels...),
 			LocalURL:           inst.localURL,
 			LocalPort:          inst.localPort,
@@ -801,6 +814,8 @@ func (p *Plugin) finishBootAsync(
 	instID := inst.id
 	hw := inst.hardware
 	highMem := inst.highMem
+	region := inst.region
+	regionLabel := inst.regionLabel
 	startedAt := inst.startedAt
 	inst.mu.Unlock()
 
@@ -838,6 +853,8 @@ func (p *Plugin) finishBootAsync(
 		Profile:        profName,
 		Hardware:       hw,
 		HighMem:        highMem,
+		Region:         region,
+		RegionLabel:    regionLabel,
 		LocalURL:       localURL,
 		SelectedModels: append([]string(nil), resolvedNames...),
 		StartedAt:      startedAt.UTC().Format(time.RFC3339),
@@ -876,6 +893,15 @@ func (p *Plugin) bootInstance(
 	})
 	if err != nil {
 		return "", startBal, 0, err
+	}
+
+	if region, regionLabel := instCli.ReadSessionRegion(session); region != "" {
+		inst.mu.Lock()
+		inst.region = region
+		inst.regionLabel = regionLabel
+		inst.mu.Unlock()
+		p.emitLog(inst.id, "[colab]", fmt.Sprintf("allocated datacenter region: %s", regionLabel))
+		p.notifyChanged()
 	}
 
 	cleanupOnFail := true

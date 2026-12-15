@@ -65,6 +65,8 @@ type LedgerRecord struct {
 	Profile        string   `json:"profile,omitempty"`
 	Hardware       string   `json:"hardware,omitempty"`
 	HighMem        bool     `json:"high_mem,omitempty"`
+	Region         string   `json:"region,omitempty"`
+	RegionLabel    string   `json:"region_label,omitempty"`
 	LocalURL       string   `json:"local_url,omitempty"`
 	SelectedModels []string `json:"selected_models,omitempty"`
 	Status         string   `json:"status"` // "running" | "stopped" | "failed"
