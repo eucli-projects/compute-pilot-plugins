@@ -120,6 +120,29 @@ func TestTunnelSpecUsesAliasOnlyForDefaultSessionAndPort(t *testing.T) {
 	}
 }
 
+func TestTunnelSpecWithForwards_ForwardsMultiplePortsOnSingleSSH(t *testing.T) {
+	cli := NewClient(ClientConfig{
+		ColabBin:        "colab",
+		SSHBin:          "ssh",
+		AuthMode:        "adc",
+		ColabConfigPath: "/tmp/sessions.json",
+		SessionName:     "comfy",
+	})
+	spec := cli.BuildTunnelSpecWithForwards(
+		"comfy",
+		"http://127.0.0.1:18188",
+		8188,
+		PortForward{LocalAddr: "127.0.0.1:19199", RemotePort: 18199},
+	)
+	joined := strings.Join(spec.Args, " ")
+	if !strings.Contains(joined, "-L 127.0.0.1:18188:127.0.0.1:8188") {
+		t.Fatalf("missing ComfyUI port forward in SSH args: %s", joined)
+	}
+	if !strings.Contains(joined, "-L 127.0.0.1:19199:127.0.0.1:18199") {
+		t.Fatalf("missing model agent port forward in SSH args: %s", joined)
+	}
+}
+
 func TestParseUsageTextAndPersistentLedger(t *testing.T) {
 	raw := "Tier: Pro\nBalance: 198.50 compute units\nUsage rate: 2.73/hr\nActive assignments: 1\n"
 	u := ParseUsageText(raw)

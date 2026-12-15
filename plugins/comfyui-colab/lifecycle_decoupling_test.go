@@ -78,6 +78,7 @@ func newTestPlugin(t *testing.T, ev plugin.EventEmitter) *Plugin {
 		GlobalDataDir: tmp,
 		OutputDir:     filepath.Join(tmp, "outputs"),
 		Events:        ev,
+		AllocatePort:  func(_ int) (int, error) { return allocateEphemeralLoopbackPort() },
 	}); err != nil {
 		t.Fatalf("Init failed: %v", err)
 	}

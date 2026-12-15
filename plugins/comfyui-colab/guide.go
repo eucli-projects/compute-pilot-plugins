@@ -45,9 +45,9 @@ Google Colab 算力节点是**按秒计费、停机即销毁**的临时虚拟机
 
 1. **分配算力与识别机房**：按选中的计费账号（独立进程级凭证隔离）与加速卡档位（如 `+"`L4` / `A100` / `G4` / `H100` / `T4` / `CPU`"+`）向 Colab 申请新 VM，并立刻解析出 Google Cloud 机房区域标签展示在卡片上。
 2. **解压整合包与补齐非 Torch 依赖**：通过纯 Python Google Drive v3 流式拉取对应 Profile 的 `+"`.tar`"+` 并解压到 `+"`/content/ComfyUI`"+`，跳过 Colab 原生 PyTorch 后补装缺失依赖并同步画布工作流。
-3. **拉起看门狗、ComfyUI 与加密 SSH 隧道**：云端启动看门狗与 `+"`127.0.0.1:8188`"+` ComfyUI；本机建立加密隧道（默认 `+"`127.0.0.1:18188`"+`）。
+3. **拉起看门狗、模型下载服务、ComfyUI 与加密 SSH 隧道**：云端启动看门狗、仅回环监听的独立模型下载服务（配单次开机随机令牌鉴权）以及 `+"`127.0.0.1:8188`"+` ComfyUI；本机通过同一条加密 SSH 隧道同时映射 ComfyUI 与模型下载端口。
 4. **立刻就绪并弹通知**：本机健康检查通过后，立刻将实例置为 `+"`ready`"+` 并触发系统通知，用户可马上打开 ComfyUI，**绝不阻塞在模型下载上**。
-5. **后台异步拉模型与实时进度条**：开机勾选的模型自动转入独立后台队列（与前端断连完全解耦），3 路并发拉取并逐文件实时回传进度百分比、已下载大小与速率；下载期间本机与云端看门狗自动保活，防止误退卡。
+5. **通过 SSH 隧道直连后台异步拉模型（彻底绕开 Colab Jupyter 通道）**：开机勾选的模型直接通过 SSH 隧道下发到云端模型下载服务，3 路并发拉取并实时轮询回传每个文件的进度百分比、已下载大小与速率；即便本机网络短暂闪断，云端下载仍持续运行且重连后自动续传进度，下载期间双端看门狗自动保活防误退卡。
 6. **运行中随时追加下载模型**：实例运行期间随时可通过工作台「追加下载模型」按钮或 CLI `+"`pull-models`"+` 动作动态补下更多组合包、模型库文件或临时直链，落位后在 ComfyUI 按 `+"`R`"+` 刷新即可使用。
 
 ## 三、Profile 环境分组与单/多实例建议
@@ -128,11 +128,11 @@ Google Colab 算力节点是**按秒计费、停机即销毁**的临时虚拟机
 实例处于运行中（`+"`ready`"+`）时，可随时通过命令行或界面向正在运行的机器下发新的模型下载任务（自动去重已有项、允许重试失败项、后台异步执行并推送逐文件进度）：
 
 - 按组合包追加下载：
-  `+"`compute-pilot action pull-models --plugin %s --params '{\"instance_id\":\"primary\",\"selected_bundles\":[\"kit-a\"]}'`"+`
+  `+"`compute-pilot action pull-models --plugin %s --params-json '{\"instance_id\":\"primary\",\"selected_bundles\":[\"kit-a\"]}'`"+`
 - 按模型库文件名追加下载：
-  `+"`compute-pilot action pull-models --plugin %s --params '{\"instance_id\":\"primary\",\"selected_models\":[\"extra.safetensors\"]}'`"+`
+  `+"`compute-pilot action pull-models --plugin %s --params-json '{\"instance_id\":\"primary\",\"selected_models\":[\"extra.safetensors\"]}'`"+`
 - 直接指定临时直链追加下载：
-  `+"`compute-pilot action pull-models --plugin %s --params '{\"instance_id\":\"primary\",\"models\":[{\"filename\":\"style.safetensors\",\"subdir\":\"loras\",\"url\":\"https://...\"}]}'`"+`
+  `+"`compute-pilot action pull-models --plugin %s --params-json '{\"instance_id\":\"primary\",\"models\":[{\"filename\":\"style.safetensors\",\"subdir\":\"loras\",\"url\":\"https://...\"}]}'`"+`
 
 ## 四、HuggingFace 私有/受限仓库令牌
 

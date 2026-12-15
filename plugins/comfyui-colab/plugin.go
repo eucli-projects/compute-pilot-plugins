@@ -40,14 +40,17 @@ type runningInstance struct {
 	region         string
 	regionLabel    string
 	selectedModels []string
-	localURL       string
-	localPort      int
-	startedAt      time.Time
-	lastActivityAt time.Time
-	activeJobs     int
-	lastError      string
-	startBalance   *float64
-	hourlyRate     float64
+	localURL        string
+	localPort       int
+	agentPort       int
+	agentURL        string
+	agentToken      string
+	startedAt       time.Time
+	lastActivityAt  time.Time
+	activeJobs      int
+	lastError       string
+	startBalance    *float64
+	hourlyRate      float64
 	tunnelCancel    context.CancelFunc
 	tunnelAlive     bool
 	bootCancel      context.CancelFunc
@@ -59,6 +62,7 @@ type runningInstance struct {
 	downloads       map[string]*ModelDownloadProgress
 	dlQueue         [][]comfyui.ModelSource
 	dlWorkerRunning bool
+	dlPollRunning   bool
 	syncMu          sync.Mutex
 	syncedKeys      map[string]struct{}
 }
@@ -678,28 +682,7 @@ func (p *Plugin) beginStart(req protocol.StartRequest) (protocol.InstanceSummary
 	}
 
 	p.mu.Lock()
-	instID := strings.TrimSpace(req.InstanceID)
-	if instID == "" {
-		for _, existing := range p.sortedInstancesLocked() {
-			existing.mu.Lock()
-			same := (existing.state == protocol.StateReady || existing.state == protocol.StateStarting) &&
-				existing.accountID == accMeta.ID &&
-				existing.profile == profName && strings.EqualFold(existing.hardware, hw) && existing.highMem == highMem
-			existing.mu.Unlock()
-			if same {
-				instID = existing.id
-				break
-			}
-		}
-		if instID == "" {
-			if len(p.instances) == 0 {
-				instID = "primary"
-			} else {
-				p.nextSeq++
-				instID = fmt.Sprintf("inst-%d", p.nextSeq+1)
-			}
-		}
-	}
+	instID := p.resolveStartInstanceIDLocked(req.InstanceID, accMeta.ID, profName, hw, highMem)
 
 	inst, exists := p.instances[instID]
 	if exists {
@@ -727,20 +710,14 @@ func (p *Plugin) beginStart(req protocol.StartRequest) (protocol.InstanceSummary
 		inst.mu.Unlock()
 	}
 
-	preferredPort := params.LocalPort
-	if preferredPort <= 0 {
-		preferredPort = p.opts.DefaultLocalPort
-	}
-	port := preferredPort
-	if p.host.AllocatePort != nil {
-		allocated, aErr := p.host.AllocatePort(preferredPort)
-		if aErr != nil {
-			p.mu.Unlock()
-			return protocol.InstanceSummary{}, nil, nil, aErr
-		}
-		port = allocated
+	port, agentPort, pErr := p.allocateInstancePortsLocked(params.LocalPort)
+	if pErr != nil {
+		p.mu.Unlock()
+		return protocol.InstanceSummary{}, nil, nil, pErr
 	}
 	localURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	agentURL := fmt.Sprintf("http://127.0.0.1:%d", agentPort)
+	agentToken := generateModelAgentToken()
 
 	sessionName := p.opts.SessionName
 	if instID != "primary" {
@@ -766,6 +743,9 @@ func (p *Plugin) beginStart(req protocol.StartRequest) (protocol.InstanceSummary
 		selectedModels: append([]string(nil), resolvedNames...),
 		localURL:       localURL,
 		localPort:      port,
+		agentPort:      agentPort,
+		agentURL:       agentURL,
+		agentToken:     agentToken,
 		bootCancel:     bootCancel,
 		runtimeCtx:     rtCtx,
 		runtimeCancel:  rtCancel,
@@ -780,6 +760,80 @@ func (p *Plugin) beginStart(req protocol.StartRequest) (protocol.InstanceSummary
 
 	go p.finishBootAsync(bootCtx, bootCancel, inst, accMeta, profName, profCfg, params, resolvedNames, initialModels)
 	return p.toInstanceSummary(inst), inst, waitCh, nil
+}
+
+func (p *Plugin) resolveStartInstanceIDLocked(requestedID, accountID, profName, hw string, highMem bool) string {
+	if id := strings.TrimSpace(requestedID); id != "" {
+		return id
+	}
+	for _, existing := range p.sortedInstancesLocked() {
+		existing.mu.Lock()
+		same := (existing.state == protocol.StateReady || existing.state == protocol.StateStarting) &&
+			existing.accountID == accountID &&
+			existing.profile == profName && strings.EqualFold(existing.hardware, hw) && existing.highMem == highMem
+		existing.mu.Unlock()
+		if same {
+			return existing.id
+		}
+	}
+	if len(p.instances) == 0 {
+		return "primary"
+	}
+	p.nextSeq++
+	return fmt.Sprintf("inst-%d", p.nextSeq+1)
+}
+
+func (p *Plugin) allocateInstancePortsLocked(requestedLocalPort int) (int, int, error) {
+	used := make(map[int]bool, len(p.instances)*2)
+	for _, existing := range p.instances {
+		existing.mu.Lock()
+		if existing.localPort > 0 {
+			used[existing.localPort] = true
+		}
+		if existing.agentPort > 0 {
+			used[existing.agentPort] = true
+		}
+		existing.mu.Unlock()
+	}
+
+	pickPort := func(preferred int) (int, error) {
+		for offset := 0; offset < 50; offset++ {
+			cand := preferred + offset
+			if used[cand] {
+				continue
+			}
+			if p.host.AllocatePort != nil {
+				allocated, err := p.host.AllocatePort(cand)
+				if err == nil && allocated > 0 && !used[allocated] {
+					used[allocated] = true
+					return allocated, nil
+				}
+			} else {
+				used[cand] = true
+				return cand, nil
+			}
+		}
+		ephemeral, err := allocateEphemeralLoopbackPort()
+		if err != nil {
+			return 0, err
+		}
+		used[ephemeral] = true
+		return ephemeral, nil
+	}
+
+	preferred := requestedLocalPort
+	if preferred <= 0 {
+		preferred = p.opts.DefaultLocalPort
+	}
+	port, err := pickPort(preferred)
+	if err != nil {
+		return 0, 0, err
+	}
+	agentPort, err := pickPort(port + 1000)
+	if err != nil {
+		return 0, 0, err
+	}
+	return port, agentPort, nil
 }
 
 func (p *Plugin) finishBootAsync(
@@ -953,6 +1007,9 @@ func (p *Plugin) bootInstance(
 		"remote_grace_seconds": p.opts.RemoteGraceSeconds,
 		"hard_max_seconds":     p.opts.HardMaxSeconds,
 		"watchdog_code":        instCli.WatchdogScript(),
+		"model_agent_code":     comfyui.ModelAgentScript(),
+		"model_agent_token":    inst.agentToken,
+		"model_agent_port":     remoteModelAgentPort,
 	}
 	if uiWFs := comfyui.LoadUIWorkflowsFromDir(p.host.WorkflowsDir, activeCkpt); len(uiWFs) > 0 {
 		bootCfg["ui_workflows"] = uiWFs
@@ -987,13 +1044,21 @@ func (p *Plugin) bootInstance(
 	}
 
 	instCli = p.applyPortableSSH(instCli)
-	spec := instCli.BuildTunnelSpec(session, inst.localURL, p.opts.RemotePort)
+	spec := instCli.BuildTunnelSpecWithForwards(
+		session,
+		inst.localURL,
+		p.opts.RemotePort,
+		colab.PortForward{
+			LocalAddr:  fmt.Sprintf("127.0.0.1:%d", inst.agentPort),
+			RemotePort: remoteModelAgentPort,
+		},
+	)
 	p.startTunnel(inst, spec)
 
 	client := comfyui.NewClient(spec.LocalURL)
 	deadline := time.Now().Add(protocol.TunnelReadyTimeout)
 	for time.Now().Before(deadline) {
-		if client.Healthy(bootCtx) {
+		if client.Healthy(bootCtx) && p.checkModelAgentHealth(bootCtx, inst.agentURL, inst.agentToken) {
 			cleanupOnFail = false
 			rate := hwSpec.EstCUPerHour
 			rCtx, rCancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -1001,7 +1066,7 @@ func (p *Plugin) bootInstance(
 				rate = info.HourlyRate
 			}
 			rCancel()
-			p.emitLog(inst.id, "[ready]", fmt.Sprintf("ComfyUI ready at %s (%s · %s · %s)", spec.LocalURL, accMeta.Label, hwSpec.DisplayName, hwSpec.VRAM))
+			p.emitLog(inst.id, "[ready]", fmt.Sprintf("ComfyUI ready at %s + SSH model agent ready at %s (%s · %s · %s)", spec.LocalURL, inst.agentURL, accMeta.Label, hwSpec.DisplayName, hwSpec.VRAM))
 			return session, startBal, rate, nil
 		}
 		select {
@@ -1010,7 +1075,7 @@ func (p *Plugin) bootInstance(
 		case <-time.After(1 * time.Second):
 		}
 	}
-	return session, startBal, 0, fmt.Errorf("ComfyUI started remotely but %s did not become healthy in time", spec.LocalURL)
+	return session, startBal, 0, fmt.Errorf("ComfyUI/model-agent started remotely but %s did not become healthy in time", spec.LocalURL)
 }
 
 func (p *Plugin) Stop(ctx context.Context, instanceID, reason string) error {

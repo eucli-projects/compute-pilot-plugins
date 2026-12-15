@@ -453,6 +453,14 @@ func handleOverview() {
 	if v := findBlockingModelPullInBootstrap(badBlockingBootstrap); len(v) == 0 {
 		t.Fatalf("Python bootstrap contract FAILED to catch model download blocking before start_comfyui()")
 	}
+
+	badColabExecModelPull := `package bad
+func execRemoteModelDownloadBatch() {
+	_, _ = instCli.Exec(ctx, sess, script, 3600, envMap, "[models]", nil)
+}`
+	if v, err := findColabExecInModelDownloads("bad6.go", badColabExecModelPull); err != nil || len(v) != 1 {
+		t.Fatalf("AST scanner FAILED to catch colab .Exec() inside runtime model downloads: v=%v err=%v", v, err)
+	}
 }
 
 // findHardCappedListRecentOutputs inspects Go AST and forbids passing a positive literal cap
@@ -519,5 +527,79 @@ func TestStaticContract_OverviewNeverHardCapsOutputsToSmallLimit(t *testing.T) {
 	}
 	if len(v) > 0 {
 		t.Fatalf("STATIC GALLERY TRUNCATION VIOLATION(S):\n  - %s", strings.Join(v, "\n  - "))
+	}
+}
+
+// findColabExecInModelDownloads inspects Go AST and forbids runtime model download logic
+// from calling colab CLI .Exec() or .Upload(), preventing regression onto the flaky Jupyter
+// kernel WebSocket channel (must use the persistent SSH-forwarded model agent instead).
+func findColabExecInModelDownloads(filename string, src any) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, 0)
+	if err != nil {
+		return nil, err
+	}
+	var violations []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if sel.Sel.Name == "Exec" || sel.Sel.Name == "Upload" {
+			pos := fset.Position(call.Pos())
+			violations = append(violations, fmt.Sprintf(
+				"%s:%d: model_downloads.go calls .%s(...) — runtime model downloads MUST use the SSH-tunneled model agent HTTP API instead of colab exec",
+				pos.Filename, pos.Line, sel.Sel.Name,
+			))
+		}
+		return true
+	})
+	return violations, nil
+}
+
+func TestStaticContract_RuntimeModelDownloadsUseSSHAgentNotColabExec(t *testing.T) {
+	root := repoRoot(t)
+	dlPath := filepath.Join(root, "plugins", "comfyui-colab", "model_downloads.go")
+	v, err := findColabExecInModelDownloads(dlPath, nil)
+	if err != nil {
+		t.Fatalf("parse model_downloads.go failed: %v", err)
+	}
+	if len(v) > 0 {
+		t.Fatalf("STATIC SSH-AGENT TRANSPORT VIOLATION(S):\n  - %s", strings.Join(v, "\n  - "))
+	}
+
+	agentPath := filepath.Join(root, "modules", "comfyui", "assets", "model_agent.py")
+	agentRaw, err := os.ReadFile(agentPath)
+	if err != nil {
+		t.Fatalf("missing remote SSH model agent script %s: %v", agentPath, err)
+	}
+	agentSrc := string(agentRaw)
+	for _, req := range []struct {
+		needle string
+		reason string
+	}{
+		{"127.0.0.1", "model_agent.py must bind strictly to loopback 127.0.0.1"},
+		{"Authorization", "model_agent.py must enforce Bearer token authentication"},
+		{"/health", "model_agent.py must expose /health endpoint"},
+		{"/pull", "model_agent.py must expose /pull endpoint"},
+		{"/status", "model_agent.py must expose /status endpoint"},
+		{"/tmp/gateway_heartbeat", "model_agent.py must touch remote watchdog heartbeat during downloads"},
+	} {
+		if !strings.Contains(agentSrc, req.needle) {
+			t.Errorf("model_agent.py contract missing %q (%s)", req.needle, req.reason)
+		}
+	}
+
+	bootPath := filepath.Join(root, "modules", "comfyui", "assets", "bootstrap_comfy.py")
+	bootRaw, err := os.ReadFile(bootPath)
+	if err != nil {
+		t.Fatalf("read bootstrap_comfy.py failed: %v", err)
+	}
+	if !strings.Contains(string(bootRaw), "start_model_agent") {
+		t.Fatal("bootstrap_comfy.py must start remote model_agent daemon alongside watchdog and ComfyUI")
 	}
 }
