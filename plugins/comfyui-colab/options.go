@@ -88,7 +88,7 @@ func ParseOptions(raw map[string]any) (Options, error) {
 		LocalIdleSeconds:   540,
 		RemoteIdleSeconds:  780,
 		RemoteGraceSeconds: 600,
-		HardMaxSeconds:     10800,
+		HardMaxSeconds:     0,
 		Profiles: map[string]comfyui.ProfileOptions{
 			"image": {},
 		},
@@ -144,8 +144,8 @@ func ParseOptions(raw map[string]any) (Options, error) {
 	if opts.RemoteIdleSeconds <= opts.LocalIdleSeconds {
 		return Options{}, fmt.Errorf("comfyui-colab violates staggered double-safety rule: remote_idle_seconds (%d) must exceed local_idle_seconds (%d)", opts.RemoteIdleSeconds, opts.LocalIdleSeconds)
 	}
-	if opts.HardMaxSeconds <= 0 {
-		return Options{}, fmt.Errorf("comfyui-colab hard_max_seconds must be positive")
+	if opts.HardMaxSeconds < 0 {
+		return Options{}, fmt.Errorf("comfyui-colab hard_max_seconds must be non-negative (0 disables wall-clock cutoff)")
 	}
 	return opts, nil
 }

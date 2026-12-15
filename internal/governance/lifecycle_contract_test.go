@@ -603,3 +603,33 @@ func TestStaticContract_RuntimeModelDownloadsUseSSHAgentNotColabExec(t *testing.
 		t.Fatal("bootstrap_comfy.py must start remote model_agent daemon alongside watchdog and ComfyUI")
 	}
 }
+
+func TestStaticContract_WatchdogNeverEnforcesDefaultHardMaxCutoff(t *testing.T) {
+	root := repoRoot(t)
+
+	wdPath := filepath.Join(root, "modules", "colab", "assets", "watchdog.py")
+	wdRaw, err := os.ReadFile(wdPath)
+	if err != nil {
+		t.Fatalf("read watchdog.py failed: %v", err)
+	}
+	wdSrc := string(wdRaw)
+	if strings.Contains(wdSrc, `cfg.get("hard_max_seconds", 10800)`) {
+		t.Fatal("watchdog.py must NOT default hard_max_seconds to 10800 (3h cutoff kills active user sessions)")
+	}
+	if !strings.Contains(wdSrc, "hard_max > 0 and uptime >= hard_max") {
+		t.Fatal("watchdog.py must guard hard_max with `hard_max > 0 and uptime >= hard_max` so 0 disables wall-clock cutoff")
+	}
+	if !strings.Contains(wdSrc, "/history?max_items=1") {
+		t.Fatal("watchdog.py must inspect ComfyUI /history?max_items=1 so fast/preview generations between ticks count as active")
+	}
+
+	optPath := filepath.Join(root, "plugins", "comfyui-colab", "options.go")
+	optRaw, err := os.ReadFile(optPath)
+	if err != nil {
+		t.Fatalf("read options.go failed: %v", err)
+	}
+	optSrc := string(optRaw)
+	if strings.Contains(optSrc, "HardMaxSeconds:     10800") || strings.Contains(optSrc, "HardMaxSeconds: 10800") {
+		t.Fatal("options.go must NOT hardcode a 3-hour default HardMaxSeconds cutoff; default MUST be 0 (unlimited while active)")
+	}
+}
