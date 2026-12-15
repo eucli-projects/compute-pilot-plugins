@@ -2,7 +2,7 @@
   "id": "comfyui-colab",
   "type": "comfyui-colab",
   "name": "ComfyUI × Colab",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "protocol_version": 1,
   "description": "一站式 Google Colab 算力部署 ComfyUI 场景插件（多账号并发隔离账号池、全档位 GPU/TPU/CPU 参数与评分、余额账本、Drive 整合包、多模型、多实例并发与断网加密抢救）",
   "tags": [
