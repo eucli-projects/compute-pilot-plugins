@@ -2069,6 +2069,18 @@
     mt.querySelectorAll("[data-del-model]").forEach(btn => btn.addEventListener("click", () => removeModel(btn.getAttribute("data-del-model"))));
   }
 
+  function fmtInstanceState(state) {
+    switch (String(state || "").toLowerCase()) {
+      case "starting": return "启动准备中";
+      case "ready": return "运行中";
+      case "stopping": return "停止中";
+      case "stopped": return "已停止";
+      case "failed":
+      case "error": return "启动失败";
+      default: return state || "未知";
+    }
+  }
+
   function renderInstances() {
     if (!overview) return;
     const insts = overview.instances || [];
@@ -2091,12 +2103,20 @@
         const limit = it.local_idle_limit_seconds || 540;
         const rem = Math.max(0, limit - (it.idle_seconds || 0));
         const pct = Math.min(100, Math.round(((it.idle_seconds || 0) / limit) * 100));
+        const isReady = it.state === "ready";
+        const isStopping = it.state === "stopping";
+        const stateLabel = fmtInstanceState(it.state);
+        const openBtn = it.local_url
+          ? (isReady
+              ? `<button type="button" class="btn btn-primary" data-open="${esc(it.local_url)}">打开 ComfyUI</button>`
+              : `<button type="button" class="btn" disabled title="实例正在准备中，就绪后自动开放打开">${isStopping ? "正在退卡..." : "启动准备中..."}</button>`)
+          : "";
         return `<div class="inst-card">
           <div class="row">
             <div>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <strong>${esc(it.id)}</strong>
-                <span class="pill ${it.state === "ready" ? "pill-ok" : "pill-warn"}">${esc(it.state)}</span>
+                <span class="pill ${isReady ? "pill-ok" : "pill-warn"}">${esc(stateLabel)}</span>
                 ${it.account_label ? `<span class="pill pill-ultra">${esc(it.account_label)}</span>` : ""}
                 <span class="pill pill-accent">${esc(it.hardware)}</span>
                 ${it.high_mem ? `<span class="pill">高内存</span>` : ""}
@@ -2105,7 +2125,7 @@
               <div class="sub" style="margin-top:4px;">${esc(it.local_url)} · 已运行 ${fmtDur(it.uptime_seconds)} · 空闲退卡 ${fmtDur(rem)} · 预计 ${fmtFixed(it.estimated_cost, 2)} CU · 队列 ${it.active_jobs || 0}</div>
             </div>
             <div class="actions">
-              ${it.local_url ? `<button type="button" class="btn btn-primary" data-open="${esc(it.local_url)}">打开 ComfyUI</button>` : ""}
+              ${openBtn}
               <button type="button" class="btn btn-danger" data-stop="${esc(it.id)}">退卡停机</button>
             </div>
           </div>

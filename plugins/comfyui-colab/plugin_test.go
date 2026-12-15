@@ -570,3 +570,106 @@ password2 = salt-demo
 		t.Fatalf("unexpected DriveConfigStatus after DELETE: %+v err=%v", stCleared, err)
 	}
 }
+
+func TestPluginDynamicGuideRoutesAndStrangerCleanliness(t *testing.T) {
+	tmp := t.TempDir()
+	raw, err := Factory("comfyui-colab", map[string]any{"default_hardware": "L4", "default_profile": "image"})
+	if err != nil {
+		t.Fatalf("Factory failed: %v", err)
+	}
+	p := raw.(*Plugin)
+	if err := p.Init(context.Background(), plugin.HostContext{
+		PluginID:      "comfyui-colab",
+		DataDir:       filepath.Join(tmp, "plugin"),
+		GlobalDataDir: tmp,
+		OutputDir:     filepath.Join(tmp, "outputs"),
+	}); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+	hp := p.HTTPHandler()
+
+	recIdx := httptest.NewRecorder()
+	hp.ServeHTTP(recIdx, httptest.NewRequest(http.MethodGet, "/guide", nil))
+	if recIdx.Code != http.StatusOK {
+		t.Fatalf("GET /guide failed: %d %s", recIdx.Code, recIdx.Body.String())
+	}
+	var idx struct {
+		Version string `json:"version"`
+		Topics  []struct {
+			ID         string `json:"id"`
+			Title      string `json:"title"`
+			Summary    string `json:"summary"`
+			WhenToRead string `json:"when_to_read"`
+		} `json:"topics"`
+	}
+	if err := json.Unmarshal(recIdx.Body.Bytes(), &idx); err != nil {
+		t.Fatalf("decode /guide failed: %v", err)
+	}
+	if idx.Version == "" || len(idx.Topics) != 5 {
+		t.Fatalf("expected 5 guide topics with version, got %+v", idx)
+	}
+
+	for _, tp := range idx.Topics {
+		recArt := httptest.NewRecorder()
+		hp.ServeHTTP(recArt, httptest.NewRequest(http.MethodGet, "/guide/"+tp.ID, nil))
+		if recArt.Code != http.StatusOK {
+			t.Fatalf("GET /guide/%s failed: %d %s", tp.ID, recArt.Code, recArt.Body.String())
+		}
+		var art struct {
+			ID      string `json:"id"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(recArt.Body.Bytes(), &art); err != nil || art.ID != tp.ID || len(art.Content) < 100 {
+			t.Fatalf("unexpected article for %s: %+v err=%v", tp.ID, art, err)
+		}
+		// Stranger's-Eye cleanliness: no local Windows drive paths or real personal emails
+		for _, forbidden := range []string{"C:\\Users\\", "E:\\", "@gmail.com"} {
+			if bytes.Contains(recArt.Body.Bytes(), []byte(forbidden)) {
+				t.Fatalf("guide topic %s leaked personal token %q", tp.ID, forbidden)
+			}
+		}
+	}
+
+	rec404 := httptest.NewRecorder()
+	hp.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/guide/nonexistent-topic", nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown guide topic, got %d", rec404.Code)
+	}
+}
+
+func TestCollectBuildWorkflowsValidationAndMerging(t *testing.T) {
+	tmp := t.TempDir()
+	wf1Path := filepath.Join(tmp, "01-canvas.json")
+	if err := os.WriteFile(wf1Path, []byte("\xef\xbb\xbf{\"nodes\": [], \"links\": []}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := collectBuildWorkflows(
+		map[string]string{"02-inline.json": `{"nodes":[{"id":1}]}`},
+		[]string{wf1Path},
+	)
+	if err != nil {
+		t.Fatalf("collectBuildWorkflows valid input failed: %v", err)
+	}
+	if len(got) != 2 || got["01-canvas.json"] == "" || got["02-inline.json"] == "" {
+		t.Fatalf("unexpected merged workflows: %+v", got)
+	}
+
+	// Reject path traversal filename
+	if _, err := collectBuildWorkflows(map[string]string{"../escape.json": `{}`}, nil); err == nil {
+		t.Fatalf("expected error for path traversal workflow name")
+	}
+	// Reject non-.json extension
+	if _, err := collectBuildWorkflows(map[string]string{"bad.txt": `{}`}, nil); err == nil {
+		t.Fatalf("expected error for non-.json workflow name")
+	}
+	// Reject malformed JSON
+	if _, err := collectBuildWorkflows(map[string]string{"broken.json": `{not json`}, nil); err == nil {
+		t.Fatalf("expected error for invalid JSON workflow content")
+	}
+	// Reject missing file path
+	if _, err := collectBuildWorkflows(nil, []string{filepath.Join(tmp, "missing.json")}); err == nil {
+		t.Fatalf("expected error for missing workflow file")
+	}
+}

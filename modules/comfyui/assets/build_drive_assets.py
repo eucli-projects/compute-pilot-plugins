@@ -458,6 +458,8 @@ def build_profile_bundle(
     custom_nodes: list[str],
     keep_versions: int,
     skip_smoke_check: bool = False,
+    workflows: dict | None = None,
+    replace_workflows: bool = False,
 ) -> None:
     profile_dir_path = f"{drive_root}/env/{profile}"
     profile_folder_id = gdrive.ensure_folder(profile_dir_path)
@@ -522,13 +524,41 @@ def build_profile_bundle(
                     out.write(line)
                     existing_lines.add(line)
 
+    wf_dest = os.path.join(COMFY_DIR, "user", "default", "workflows")
+    if replace_workflows and os.path.isdir(wf_dest):
+        for old_wf in os.listdir(wf_dest):
+            if old_wf.endswith(".json"):
+                try:
+                    os.remove(os.path.join(wf_dest, old_wf))
+                except OSError:
+                    pass
+
+    packed_wf_count = 0
+    if isinstance(workflows, dict) and workflows:
+        os.makedirs(wf_dest, exist_ok=True)
+        for raw_name, raw_content in sorted(workflows.items()):
+            clean_name = os.path.basename(str(raw_name).strip())
+            if not clean_name or not clean_name.endswith(".json") or clean_name in (".", ".."):
+                raise ValueError(f"unsafe workflow filename: {raw_name!r}")
+            if isinstance(raw_content, str):
+                parsed = json.loads(raw_content)
+                text = json.dumps(parsed, ensure_ascii=False, indent=2) + "\n"
+            else:
+                text = json.dumps(raw_content, ensure_ascii=False, indent=2) + "\n"
+            with open(os.path.join(wf_dest, clean_name), "w", encoding="utf-8") as wf_out:
+                wf_out.write(text)
+            packed_wf_count += 1
+
     wf_stage = "/tmp/upload_workflows"
     if os.path.isdir(wf_stage):
-        wf_dest = os.path.join(COMFY_DIR, "user", "default", "workflows")
         os.makedirs(wf_dest, exist_ok=True)
-        for fname in os.listdir(wf_stage):
+        for fname in sorted(os.listdir(wf_stage)):
             if fname.endswith(".json"):
                 shutil.copy2(os.path.join(wf_stage, fname), os.path.join(wf_dest, fname))
+                packed_wf_count += 1
+
+    if packed_wf_count > 0:
+        log(f"Packed {packed_wf_count} workflow file(s) into ComfyUI/user/default/workflows/")
 
     if not skip_smoke_check:
         smoke_test_comfyui()
@@ -671,6 +701,8 @@ def main() -> None:
         incremental = bool(cfg.get("incremental", True))
         version = str(cfg.get("version", "")).strip()
         custom_nodes = cfg.get("custom_nodes") or []
+        workflows = cfg.get("workflows") or {}
+        replace_workflows = bool(cfg.get("replace_workflows", False))
         keep_versions = int(cfg.get("keep_versions", 3))
         skip_smoke_check = bool(cfg.get("skip_smoke_check", False))
 
@@ -684,6 +716,8 @@ def main() -> None:
                 custom_nodes,
                 keep_versions,
                 skip_smoke_check=skip_smoke_check,
+                workflows=workflows,
+                replace_workflows=replace_workflows,
             )
 
         model_url = str(cfg.get("model_url", "")).strip()
@@ -700,6 +734,7 @@ def main() -> None:
                     os.remove(p)
             except Exception:
                 pass
+        shutil.rmtree("/tmp/upload_workflows", ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -1157,19 +1157,25 @@ func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (str
 	if err != nil {
 		return "", err
 	}
+	workflowsMap, err := collectBuildWorkflows(req.Workflows, req.WorkflowFiles)
+	if err != nil {
+		return "", err
+	}
 	cfgPayload := map[string]any{
-		"drive_root":       p.effectiveDriveRoot(),
-		"profile":          profName,
-		"version":          strings.TrimSpace(req.Version),
-		"pack_env":         req.PackEnv,
-		"incremental":      req.Incremental,
-		"custom_nodes":     req.CustomNodes,
-		"keep_versions":    keep,
-		"skip_smoke_check": req.SkipSmokeCheck,
-		"model_url":        strings.TrimSpace(req.ModelURL),
-		"model_filename":   strings.TrimSpace(req.ModelFilename),
-		"model_subdir":     modelSubdir,
-		"drive_oauth":      driveOAuth,
+		"drive_root":        p.effectiveDriveRoot(),
+		"profile":           profName,
+		"version":           strings.TrimSpace(req.Version),
+		"pack_env":          req.PackEnv,
+		"incremental":       req.Incremental,
+		"custom_nodes":      req.CustomNodes,
+		"workflows":         workflowsMap,
+		"replace_workflows": req.ReplaceWorkflows,
+		"keep_versions":     keep,
+		"skip_smoke_check":  req.SkipSmokeCheck,
+		"model_url":         strings.TrimSpace(req.ModelURL),
+		"model_filename":    strings.TrimSpace(req.ModelFilename),
+		"model_subdir":      modelSubdir,
+		"drive_oauth":       driveOAuth,
 	}
 	rawCfg, err := json.MarshalIndent(cfgPayload, "", "  ")
 	if err != nil {
@@ -1369,6 +1375,8 @@ func (p *Plugin) stopTunnel(inst *runningInstance) {
 // HTTPHandler exposes the unified private API under /api/plugins/<id>/* for this plugin's cockpit UI.
 func (p *Plugin) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/guide", p.handleGuideIndex)
+	mux.HandleFunc("/guide/", p.handleGuideArticle)
 	mux.HandleFunc("/overview", func(w http.ResponseWriter, _ *http.Request) {
 		profs := make([]string, 0, len(p.opts.Profiles))
 		for k := range p.opts.Profiles {
@@ -1965,6 +1973,70 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func validateWorkflowFilename(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", fmt.Errorf("workflow filename cannot be empty")
+	}
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || name == "." {
+		return "", fmt.Errorf("unsafe workflow filename %q (must be a plain .json basename)", raw)
+	}
+	if !strings.HasSuffix(strings.ToLower(name), ".json") {
+		return "", fmt.Errorf("workflow filename %q must end with .json", raw)
+	}
+	return name, nil
+}
+
+func collectBuildWorkflows(inline map[string]string, filePaths []string) (map[string]string, error) {
+	if len(inline) == 0 && len(filePaths) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(inline)+len(filePaths))
+	for _, fp := range filePaths {
+		cleanPath := strings.TrimSpace(fp)
+		if cleanPath == "" {
+			continue
+		}
+		name, err := validateWorkflowFilename(filepath.Base(cleanPath))
+		if err != nil {
+			return nil, err
+		}
+		raw, err := os.ReadFile(cleanPath)
+		if err != nil {
+			return nil, fmt.Errorf("read workflow file %q: %w", cleanPath, err)
+		}
+		trimmed := bytesTrimBOM(raw)
+		if !json.Valid(trimmed) {
+			return nil, fmt.Errorf("workflow file %q does not contain valid JSON", cleanPath)
+		}
+		out[name] = string(trimmed)
+	}
+	inlineKeys := make([]string, 0, len(inline))
+	for k := range inline {
+		inlineKeys = append(inlineKeys, k)
+	}
+	sort.Strings(inlineKeys)
+	for _, rawName := range inlineKeys {
+		name, err := validateWorkflowFilename(rawName)
+		if err != nil {
+			return nil, err
+		}
+		content := strings.TrimSpace(inline[rawName])
+		if !json.Valid([]byte(content)) {
+			return nil, fmt.Errorf("inline workflow %q does not contain valid JSON", name)
+		}
+		out[name] = content
+	}
+	return out, nil
+}
+
+func bytesTrimBOM(b []byte) []byte {
+	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+		return b[3:]
+	}
+	return b
 }
 
 var (
