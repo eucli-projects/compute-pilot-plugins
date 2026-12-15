@@ -2120,6 +2120,7 @@
                 ${it.account_label ? `<span class="pill pill-ultra">${esc(it.account_label)}</span>` : ""}
                 <span class="pill pill-accent">${esc(it.hardware)}</span>
                 ${it.high_mem ? `<span class="pill">高内存</span>` : ""}
+                ${(it.region_label || it.region) ? `<span class="pill" title="Google Cloud 机房区域">${esc(it.region_label || it.region)}</span>` : ""}
                 <span class="pill">${esc(it.profile)}</span>
               </div>
               <div class="sub" style="margin-top:4px;">${esc(it.local_url)} · 已运行 ${fmtDur(it.uptime_seconds)} · 空闲退卡 ${fmtDur(rem)} · 预计 ${fmtFixed(it.estimated_cost, 2)} CU · 队列 ${it.active_jobs || 0}</div>
@@ -2233,15 +2234,17 @@
     const recs = overview.records || [];
     document.getElementById("ledgerContainer").innerHTML = recs.length === 0
       ? `<div class="empty-state"><div class="empty-title">暂无启动与花费记录</div><div class="sub">每次启动并释放 Colab 实例后，系统会自动对账记录真实消耗的 CU 算力。</div></div>`
-      : `<table><thead><tr><th>实例</th><th>账号</th><th>算力</th><th>状态</th><th>时长</th><th>消耗 CU</th><th>开始时间</th><th>原因</th></tr></thead><tbody>` +
+      : `<table><thead><tr><th>实例</th><th>账号</th><th>算力</th><th>机房</th><th>状态</th><th>时长</th><th>消耗 CU</th><th>开始时间</th><th>原因</th></tr></thead><tbody>` +
         recs.map(r => {
           const cu = r.actual_cost != null ? `${fmtFixed(r.actual_cost, 2)} (实测)` : `${fmtFixed(r.estimated_cost, 2)} (估算)`;
           const cls = r.status === "running" ? "pill-ok" : r.status === "failed" ? "pill-danger" : "";
           const accText = r.account_label || "系统默认";
+          const regionText = r.region_label || r.region || "-";
           return `<tr>
             <td><strong>${esc(r.instance_id)}</strong></td>
             <td class="nowrap"><span class="pill">${esc(accText)}</span></td>
             <td class="nowrap">${esc(r.hardware || "-")}${r.high_mem ? " (高内存)" : ""}</td>
+            <td class="nowrap">${regionText !== "-" ? `<span class="pill">${esc(regionText)}</span>` : `<span style="color:var(--muted);">-</span>`}</td>
             <td class="nowrap"><span class="pill ${cls}">${esc(r.status)}</span></td>
             <td class="nowrap">${fmtDur(r.duration_sec)}</td>
             <td class="nowrap"><strong>${cu}</strong></td>

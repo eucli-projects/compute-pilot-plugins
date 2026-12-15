@@ -170,6 +170,8 @@ function createHarnessServer() {
           state: 'starting',
           hardware: parsed.hardware || 'L4',
           high_mem: !!parsed.high_mem,
+          region: 'asia-east1',
+          region_label: '台湾 · asia-east1',
           profile: parsed.profile || 'image',
           account_label: 'DemoPro',
           local_url: 'http://127.0.0.1:18188',
@@ -420,7 +422,7 @@ async function main() {
         const disabledBtn = Array.from(document.querySelectorAll('#instContainer button')).find(b => b.textContent.includes('启动准备中...'));
         const openBtn = document.querySelector('#instContainer [data-open]');
         const startBtn = document.getElementById('btnStart');
-        return text.includes('启动准备中') && !text.includes('starting') && Boolean(disabledBtn?.disabled) && !openBtn && !startBtn.disabled;
+        return text.includes('启动准备中') && text.includes('台湾 · asia-east1') && !text.includes('starting') && Boolean(disabledBtn?.disabled) && !openBtn && !startBtn.disabled;
       })()`)
     })
     log('断言 1 通过：点击启动后立即返回 202，显示「启动准备中」且禁用打开按钮')
