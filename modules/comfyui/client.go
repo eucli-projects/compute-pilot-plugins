@@ -56,6 +56,9 @@ func BootstrapScript() string { return assets.BootstrapComfyPy }
 // BuildAssetsScript returns the pure-Python ComfyUI environment builder script embedded in this module.
 func BuildAssetsScript() string { return assets.BuildDriveAssetsPy }
 
+// PullModelsScript returns the pure-Python async model downloader script with structured progress output.
+func PullModelsScript() string { return assets.PullModelsPy }
+
 // Client talks to any reachable ComfyUI HTTP API endpoint (local or tunneled).
 type Client struct {
 	baseURL    string

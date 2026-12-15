@@ -41,14 +41,14 @@ Google Colab 算力节点是**按秒计费、停机即销毁**的临时虚拟机
 2. **动态模型直拉（开机按需落盘到 Colab 本地高速 SSD）**：
    - 每次开机前勾选本次要用的**模型组合包**或单个模型；启动脚本会按登记的相对子目录将权重直接拉进云端 `+"`/content/ComfyUI/models/<subdir>/<filename>`"+`，绝不塞进整合包，也不拖慢其他工作流的冷启动。
 
-## 二、一次正式开机的完整 6 步流水线
+## 二、一次正式开机的解耦流水线（开机不等模型）
 
-1. **分配算力**：按选中的计费账号（独立进程级凭证隔离）与加速卡档位（如 `+"`L4` / `A100` / `H100` / `T4` / `CPU`"+`）向 Colab 申请新 VM。
-2. **注入开机配置**：向云端上传临时的 `+"`/tmp/gateway_boot.json`"+`（含 Profile、指定或 latest 版本、勾选的模型下载清单、看门狗阈值、一次性 Drive OAuth 与加密抢救密钥）。
-3. **解压整合包与补齐非 Torch 依赖**：通过纯 Python Google Drive v3 流式拉取对应 Profile 的 `+"`.tar`"+` 并解压到 `+"`/content/ComfyUI`"+`，跳过 Colab 原生 PyTorch 后高速补装缺失依赖。
-4. **并发下载模型与拉起看门狗**：并发拉取勾选的模型到各自声明的子目录（优先走 `+"`huggingface_hub`"+` 与已配置令牌），并在云端后台启动独立空闲看门狗进程。
-5. **拉起 ComfyUI 与加密 SSH 隧道**：云端在 `+"`127.0.0.1:8188`"+` 启动 ComfyUI；本机使用插件数据目录内的便携 Ed25519 SSH 密钥建立 `+"`127.0.0.1:<local_port> -> 127.0.0.1:8188`"+` 加密转发（默认本地端口 `+"`18188`"+`，刻意避开本机可能运行的本地 ComfyUI `+"`8188`"+`）。
-6. **就绪广播与通知**：本机探测 `+"`/system_stats`"+` 通过后，将实例状态由 `+"`starting`"+` 切换为 `+"`ready`"+`，桌面端同步弹出系统通知，即可点击「打开 ComfyUI」或由外部客户端直连本地端口。
+1. **分配算力与识别机房**：按选中的计费账号（独立进程级凭证隔离）与加速卡档位（如 `+"`L4` / `A100` / `G4` / `H100` / `T4` / `CPU`"+`）向 Colab 申请新 VM，并立刻解析出 Google Cloud 机房区域标签展示在卡片上。
+2. **解压整合包与补齐非 Torch 依赖**：通过纯 Python Google Drive v3 流式拉取对应 Profile 的 `+"`.tar`"+` 并解压到 `+"`/content/ComfyUI`"+`，跳过 Colab 原生 PyTorch 后补装缺失依赖并同步画布工作流。
+3. **拉起看门狗、ComfyUI 与加密 SSH 隧道**：云端启动看门狗与 `+"`127.0.0.1:8188`"+` ComfyUI；本机建立加密隧道（默认 `+"`127.0.0.1:18188`"+`）。
+4. **立刻就绪并弹通知**：本机健康检查通过后，立刻将实例置为 `+"`ready`"+` 并触发系统通知，用户可马上打开 ComfyUI，**绝不阻塞在模型下载上**。
+5. **后台异步拉模型与实时进度条**：开机勾选的模型自动转入独立后台队列（与前端断连完全解耦），3 路并发拉取并逐文件实时回传进度百分比、已下载大小与速率；下载期间本机与云端看门狗自动保活，防止误退卡。
+6. **运行中随时追加下载模型**：实例运行期间随时可通过工作台「追加下载模型」按钮或 CLI `+"`pull-models`"+` 动作动态补下更多组合包、模型库文件或临时直链，落位后在 ComfyUI 按 `+"`R`"+` 刷新即可使用。
 
 ## 三、Profile 环境分组与单/多实例建议
 
@@ -123,12 +123,23 @@ Google Colab 算力节点是**按秒计费、停机即销毁**的临时虚拟机
   `+"`compute-pilot plugin-api --plugin %s --method POST --body-json '{\"id\":\"kit-a\",\"name\":\"套件名称\",\"description\":\"说明\",\"models\":[\"main.safetensors\",\"te.safetensors\",\"vae.safetensors\"]}' /model-bundles`"+`
 - 删除组合包：`+"`compute-pilot plugin-api --plugin %s --method DELETE --query id=kit-a /model-bundles`"+`
 
-## 三、HuggingFace 私有/受限仓库令牌
+## 三、运行中随时追加下载模型（不重启实例、不阻塞调用）
+
+实例处于运行中（`+"`ready`"+`）时，可随时通过命令行或界面向正在运行的机器下发新的模型下载任务（自动去重已有项、允许重试失败项、后台异步执行并推送逐文件进度）：
+
+- 按组合包追加下载：
+  `+"`compute-pilot action pull-models --plugin %s --params '{\"instance_id\":\"primary\",\"selected_bundles\":[\"kit-a\"]}'`"+`
+- 按模型库文件名追加下载：
+  `+"`compute-pilot action pull-models --plugin %s --params '{\"instance_id\":\"primary\",\"selected_models\":[\"extra.safetensors\"]}'`"+`
+- 直接指定临时直链追加下载：
+  `+"`compute-pilot action pull-models --plugin %s --params '{\"instance_id\":\"primary\",\"models\":[{\"filename\":\"style.safetensors\",\"subdir\":\"loras\",\"url\":\"https://...\"}]}'`"+`
+
+## 四、HuggingFace 私有/受限仓库令牌
 
 - 查询脱敏状态：`+"`compute-pilot plugin-api --plugin %s /credentials`"+`
 - 保存令牌到插件专属数据目录：`+"`compute-pilot plugin-api --plugin %s --method POST --body-json '{\"hf_token\":\"hf_...\"}' /credentials`"+`
 - 清除令牌：`+"`compute-pilot plugin-api --plugin %s --method DELETE /credentials`"+`
-`, ver, pid, pid, pid, pid, pid, pid, pid, pid, pid),
+`, ver, pid, pid, pid, pid, pid, pid, pid, pid, pid, pid, pid, pid),
 		},
 		{
 			slug:       "offline-pack",

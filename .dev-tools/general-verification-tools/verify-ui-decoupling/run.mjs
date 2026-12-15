@@ -21,6 +21,10 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..', '..')
 const UI_HTML_PATH = path.join(REPO_ROOT, 'plugins', 'comfyui-colab', 'assets', 'ui', 'index.html')
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
 
 function log(msg) {
   process.stdout.write(`[verify-ui-decoupling] ${msg}\n`)
@@ -81,11 +85,17 @@ function encodeWsTextFrame(text) {
 function createHarnessServer() {
   const html = fs.readFileSync(UI_HTML_PATH, 'utf8')
   const wsClients = new Set()
+  const dummyOutputs = Array.from({ length: 85 }, (_, i) => ({
+    filename: `demo_art_${String(85 - i).padStart(3, '0')}.png`,
+    size_bytes: 120_000 + i * 1024,
+    mtime: 1797300000 - i * 60,
+  }))
   const state = {
     instances: [],
     bootStartedCount: 0,
     bootAbortedByClient: false,
     bootAlive: false,
+    pullRequestsCount: 0,
     wsConnectionsTotal: 0,
   }
 
@@ -135,12 +145,16 @@ function createHarnessServer() {
       instances: state.instances,
       records: [],
       ledger_summary: { count: 0, total_cu: 0 },
-      models: [{ id: 'm1', profile: 'image', filename: 'demo_sdxl.safetensors', subdir: 'checkpoints', url: 'https://example.invalid/demo.safetensors', default: true }],
+      models: [
+        { id: 'm1', profile: 'image', filename: 'demo_sdxl.safetensors', subdir: 'checkpoints', url: 'https://example.invalid/demo.safetensors', default: true },
+        { id: 'm2', profile: 'image', filename: 'extra_lora.safetensors', subdir: 'loras', url: 'https://example.invalid/extra_lora.safetensors', default: false },
+      ],
       model_bundles: [{ id: 'b1', name: '演示组合包', description: '用于浏览器沙箱验收', models: ['demo_sdxl.safetensors'] }],
       credentials: { hf_token_configured: false },
       prefs: { auto_sync_outputs: true },
       drive_cache: null,
-      outputs: [],
+      outputs: dummyOutputs,
+      outputs_total: dummyOutputs.length,
     }
   }
 
@@ -151,9 +165,45 @@ function createHarnessServer() {
       res.end(html)
       return
     }
+    if (u.pathname.startsWith('/api/outputs/')) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' })
+      res.end(TINY_PNG)
+      return
+    }
     if (u.pathname === '/api/plugins/comfyui-colab/overview') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify(buildOverview()))
+      return
+    }
+    if (u.pathname === '/api/plugins/comfyui-colab/instances/models/pull' && req.method === 'POST') {
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        const parsed = body ? JSON.parse(body) : {}
+        state.pullRequestsCount += 1
+        const inst = state.instances[0]
+        if (inst) {
+          inst.model_downloads = inst.model_downloads || []
+          for (const fn of (parsed.selected_models || [])) {
+            inst.model_downloads.push({
+              filename: fn,
+              subdir: 'loras',
+              status: 'queued',
+              downloaded_bytes: 0,
+              total_bytes: 256 * 1024 * 1024,
+              percent: 0,
+              speed_mbps: 0,
+            })
+          }
+        }
+        res.writeHead(202, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({
+          instance_id: inst?.id || 'sandbox-primary',
+          enqueued: (parsed.selected_models || []).map(fn => `loras/${fn}`),
+          skipped: [],
+          model_downloads: inst?.model_downloads || [],
+        }))
+      })
       return
     }
     if (u.pathname === '/api/plugins/comfyui-colab/instances/start' && req.method === 'POST') {
@@ -230,8 +280,37 @@ function createHarnessServer() {
       if (state.instances.length > 0) {
         state.instances[0].state = 'ready'
         state.instances[0].uptime_seconds = 18
+        state.instances[0].model_downloads = [
+          {
+            filename: 'demo_sdxl.safetensors',
+            subdir: 'checkpoints',
+            status: 'downloading',
+            downloaded_bytes: 512 * 1024 * 1024,
+            total_bytes: 1024 * 1024 * 1024,
+            percent: 50,
+            speed_mbps: 142.3,
+          },
+        ]
       }
       broadcastEvent('instances.updated', { plugin_id: 'comfyui-colab', instance_id: state.instances[0]?.id || '', state: 'ready' })
+    },
+    markAllModelsDone() {
+      if (state.instances.length > 0) {
+        const list = (state.instances[0].model_downloads || []).map(d => ({
+          ...d,
+          status: 'done',
+          downloaded_bytes: d.total_bytes || 1024 * 1024 * 1024,
+          total_bytes: d.total_bytes || 1024 * 1024 * 1024,
+          percent: 100,
+          speed_mbps: 155.0,
+        }))
+        state.instances[0].model_downloads = list
+        broadcastEvent('models.progress', {
+          plugin_id: 'comfyui-colab',
+          instance_id: state.instances[0].id,
+          model_downloads: list,
+        })
+      }
     },
     emitStartFailed(errorMessage) {
       broadcastEvent('instance.start_failed', {
@@ -446,19 +525,62 @@ async function main() {
     fs.writeFileSync(startingShotPath, Buffer.from(startingShot.data, 'base64'))
     log(`断言 3 通过：重返工作台后「启动准备中」状态无缝恢复，WS 重连成功（截图：${startingShotPath}）`)
 
-    // 5. 后台开机完成并广播 instances.updated，验证卡片自动变为「运行中」并启用「打开 ComfyUI」
+    // 5. 后台开机完成并广播 instances.updated，验证卡片立刻变为「运行中」、开放「打开 ComfyUI」与「追加下载模型」，且同步展示后台模型下载进度条
     harness.markReady()
-    await waitForCondition('WS 推送 ready 后变为「运行中」并开放打开按钮', async () => {
+    await waitForCondition('WS 推送 ready 后变为「运行中」、开放打开按钮并展示异步模型下载进度', async () => {
       return cdp.eval(`(() => {
         const text = document.getElementById('instContainer')?.textContent || '';
         const openBtn = document.querySelector('#instContainer [data-open]');
-        return text.includes('运行中') && Boolean(openBtn && !openBtn.disabled && openBtn.textContent.includes('打开 ComfyUI'));
+        const pullBtn = document.querySelector('#instContainer [data-pull-models]');
+        return text.includes('运行中') && text.includes('下载中') && text.includes('50%') && text.includes('demo_sdxl.safetensors') && Boolean(openBtn && !openBtn.disabled) && Boolean(pullBtn);
       })()`)
     })
     const readyShot = await cdp.send('Page.captureScreenshot', { format: 'png' })
     const readyShotPath = path.join(evidenceDir, 'ui-decoupling-ready.png')
     fs.writeFileSync(readyShotPath, Buffer.from(readyShot.data, 'base64'))
-    log(`断言 4 通过：收到 WS 就绪事件后卡片自动切为「运行中」并开放打开按钮（截图：${readyShotPath}）`)
+    log(`断言 4 通过：ComfyUI 就绪立刻可打开且同步展示逐文件后台下载进度条（截图：${readyShotPath}）`)
+
+    // 5b. 点击「追加下载模型」，勾选 extra_lora.safetensors 下发 202 异步请求，随后 WS 推 models.progress 完成
+    await cdp.eval(`document.querySelector('#instContainer [data-pull-models]').click()`)
+    await waitForCondition('追加下载模型弹窗打开并列出未下载模型', async () => {
+      return cdp.eval(`Boolean(document.getElementById('pullModelsModal')?.classList.contains('open') && document.querySelector('#pullModalModelList input[value="extra_lora.safetensors"]'))`)
+    })
+    await cdp.eval(`(() => {
+      const cb = document.querySelector('#pullModalModelList input[value="extra_lora.safetensors"]');
+      cb.checked = true;
+      document.getElementById('btnSubmitPullModels').click();
+    })()`)
+    await waitForCondition('追加下载模型进入排队并回显到卡片', async () => {
+      return cdp.eval(`(document.getElementById('instContainer')?.textContent || '').includes('extra_lora.safetensors')`)
+    })
+    harness.markAllModelsDone()
+    await waitForCondition('WS models.progress 推送后全部模型切为「已就绪」', async () => {
+      return cdp.eval(`(() => {
+        const text = document.getElementById('instContainer')?.textContent || '';
+        return text.includes('2/2 已就绪') && !text.includes('排队中') && !text.includes('下载中');
+      })()`)
+    })
+    log('断言 5 通过：运行中随时追加下载模型（202 非阻塞）并通过 WS 实时更新至全部已就绪')
+
+    // 5c. 切换至「成品画廊」，验证 85 张全量不截断 + 分页加载更多
+    await cdp.eval(`document.querySelector('#navBar [data-view="gallery"]').click()`)
+    await waitForCondition('画廊显示 85 张全量总数且首批渲染 60 张并给出加载更多按钮', async () => {
+      return cdp.eval(`(() => {
+        const sum = document.getElementById('gallerySummaryText')?.textContent || '';
+        const thumbs = document.querySelectorAll('#galleryContainer .thumb').length;
+        const moreBtn = document.getElementById('btnGalleryLoadMore');
+        return sum.includes('共 85 张图片') && thumbs === 60 && Boolean(moreBtn);
+      })()`)
+    })
+    await cdp.eval(`document.getElementById('btnGalleryLoadMore').click()`)
+    await waitForCondition('点击加载更多后展示全部 85 张图片', async () => {
+      return cdp.eval(`document.querySelectorAll('#galleryContainer .thumb').length === 85`)
+    })
+    const galleryShot = await cdp.send('Page.captureScreenshot', { format: 'png' })
+    const galleryShotPath = path.join(evidenceDir, 'ui-gallery-full.png')
+    fs.writeFileSync(galleryShotPath, Buffer.from(galleryShot.data, 'base64'))
+    log(`断言 6 通过：成品画廊取消 40 张硬截断，85 张图片分页加载完整呈现（截图：${galleryShotPath}）`)
+    await cdp.eval(`document.querySelector('#navBar [data-view="workbench"]').click()`)
 
     // 6. 后台推送异步启动失败事件 instance.start_failed，验证前端实时弹出红色错误提示条
     const fakeErr = 'Colab GPU 配额不足（沙箱模拟异步失败）'
@@ -472,7 +594,7 @@ async function main() {
     const errShot = await cdp.send('Page.captureScreenshot', { format: 'png' })
     const errShotPath = path.join(evidenceDir, 'ui-decoupling-error-toast.png')
     fs.writeFileSync(errShotPath, Buffer.from(errShot.data, 'base64'))
-    log(`断言 5 通过：收到 WS 异步失败事件后实时弹出红色错误提示条（截图：${errShotPath}）`)
+    log(`断言 7 通过：收到 WS 异步失败事件后实时弹出红色错误提示条（截图：${errShotPath}）`)
 
     if (consoleErrors.length > 0 || pageExceptions.length > 0) {
       throw new Error(`浏览器运行期出现控制台错误或未捕获异常：consoleErrors=${JSON.stringify(consoleErrors)} pageExceptions=${JSON.stringify(pageExceptions)}`)
@@ -489,12 +611,13 @@ async function main() {
       screenshots: {
         starting_restored: startingShotPath,
         ready: readyShotPath,
+        gallery_full: galleryShotPath,
         error_toast: errShotPath,
       },
     }
     const reportPath = path.join(evidenceDir, 'verify-ui-decoupling.report.json')
     fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
-    log(`PASS：真实浏览器前后端解耦 E2E 全部 6 项断言通过（耗时 ${report.elapsed_ms}ms，报告：${reportPath}）`)
+    log(`PASS：真实浏览器前后端解耦 E2E 全部 7 项断言通过（耗时 ${report.elapsed_ms}ms，报告：${reportPath}）`)
   } finally {
     if (cdp) {
       try { await cdp.send('Browser.close') } catch {}
