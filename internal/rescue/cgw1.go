@@ -67,7 +67,7 @@ func parseRcloneINIOrdered(confPath string) ([]string, map[string]map[string]str
 	if err != nil {
 		return nil, nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var order []string
 	sections := make(map[string]map[string]string)
@@ -217,95 +217,91 @@ func InspectRcloneConfig(confPath string) (RcloneInspection, error) {
 // AutoSelectRemotes chooses the best Google Drive remote and optional matching
 // Crypt remote from an inspected rclone.conf using purely generic heuristics.
 func AutoSelectRemotes(insp RcloneInspection, preferredDrive, preferredRescue string) (string, string, error) {
-	prefDrive := strings.TrimRight(strings.TrimSpace(preferredDrive), ":")
-	prefRescue := strings.TrimRight(strings.TrimSpace(preferredRescue), ":")
-
-	var chosenDrive string
-	if prefDrive != "" {
-		found := false
-		for _, d := range insp.Drives {
-			if strings.EqualFold(d.Name, prefDrive) {
-				found = true
-				if !d.HasOAuth {
-					return "", "", fmt.Errorf("rclone 远端 %q 缺少完整 OAuth 凭证（需要 client_id、client_secret 与 refresh_token）", d.Name)
-				}
-				chosenDrive = d.Name
-				break
-			}
-		}
-		if !found {
-			return "", "", fmt.Errorf("在 rclone.conf 中未找到 Google Drive 远端 %q", prefDrive)
-		}
-	} else {
-		var ready []RcloneDriveCandidate
-		for _, d := range insp.Drives {
-			if d.HasOAuth {
-				ready = append(ready, d)
-			}
-		}
-		if len(ready) == 0 {
-			if len(insp.Drives) > 0 {
-				return "", "", fmt.Errorf("检测到 Google Drive 远端（%s），但缺少自定义 client_id / client_secret；直连 Drive API 需要自定义 OAuth 凭证，请改用手动编辑填写或在 rclone 中配置 OAuth Client", insp.Drives[0].Name)
-			}
-			return "", "", errors.New("rclone.conf 中未找到 type = drive 的 Google Drive 配置节")
-		}
-		// Prefer a Drive remote that already has a valid paired crypt remote.
-		chosenDrive = ready[0].Name
-		if len(ready) > 1 {
-			for _, d := range ready {
-				hasPaired := false
-				for _, c := range insp.Crypts {
-					if c.HasPassword && strings.EqualFold(c.UnderlyingRemote, d.Name) {
-						hasPaired = true
-						break
-					}
-				}
-				if hasPaired {
-					chosenDrive = d.Name
-					break
-				}
-			}
-		}
+	chosenDrive, err := selectDriveRemote(insp, strings.TrimRight(strings.TrimSpace(preferredDrive), ":"))
+	if err != nil {
+		return "", "", err
 	}
-
-	var chosenRescue string
-	if prefRescue != "" {
-		found := false
-		for _, c := range insp.Crypts {
-			if strings.EqualFold(c.Name, prefRescue) {
-				found = true
-				if !c.HasPassword {
-					return "", "", fmt.Errorf("加密抢救远端 %q 缺少 password 字段", c.Name)
-				}
-				chosenRescue = c.Name
-				break
-			}
-		}
-		if !found {
-			return "", "", fmt.Errorf("在 rclone.conf 中未找到加密远端 %q", prefRescue)
-		}
-	} else {
-		var matching []RcloneCryptCandidate
-		for _, c := range insp.Crypts {
-			if c.HasPassword && strings.EqualFold(c.UnderlyingRemote, chosenDrive) {
-				matching = append(matching, c)
-			}
-		}
-		if len(matching) == 1 {
-			chosenRescue = matching[0].Name
-		} else if len(matching) > 1 {
-			chosenRescue = matching[0].Name
-			for _, c := range matching {
-				low := strings.ToLower(c.Name + " " + c.RemotePath)
-				if strings.Contains(low, "rescue") || strings.Contains(low, "comfy") {
-					chosenRescue = c.Name
-					break
-				}
-			}
-		}
+	chosenRescue, err := selectRescueRemote(insp, chosenDrive, strings.TrimRight(strings.TrimSpace(preferredRescue), ":"))
+	if err != nil {
+		return "", "", err
 	}
-
 	return chosenDrive, chosenRescue, nil
+}
+
+func selectDriveRemote(insp RcloneInspection, prefDrive string) (string, error) {
+	if prefDrive != "" {
+		for _, d := range insp.Drives {
+			if !strings.EqualFold(d.Name, prefDrive) {
+				continue
+			}
+			if !d.HasOAuth {
+				return "", fmt.Errorf("rclone 远端 %q 缺少完整 OAuth 凭证（需要 client_id、client_secret 与 refresh_token）", d.Name)
+			}
+			return d.Name, nil
+		}
+		return "", fmt.Errorf("在 rclone.conf 中未找到 Google Drive 远端 %q", prefDrive)
+	}
+
+	var ready []RcloneDriveCandidate
+	for _, d := range insp.Drives {
+		if d.HasOAuth {
+			ready = append(ready, d)
+		}
+	}
+	if len(ready) == 0 {
+		if len(insp.Drives) > 0 {
+			return "", fmt.Errorf("检测到 Google Drive 远端（%s），但缺少自定义 client_id / client_secret；直连 Drive API 需要自定义 OAuth 凭证，请改用手动编辑填写或在 rclone 中配置 OAuth Client", insp.Drives[0].Name)
+		}
+		return "", errors.New("rclone.conf 中未找到 type = drive 的 Google Drive 配置节")
+	}
+	// Prefer a Drive remote that already has a valid paired crypt remote.
+	for _, d := range ready {
+		if hasPairedCrypt(insp.Crypts, d.Name) {
+			return d.Name, nil
+		}
+	}
+	return ready[0].Name, nil
+}
+
+func hasPairedCrypt(crypts []RcloneCryptCandidate, driveName string) bool {
+	for _, c := range crypts {
+		if c.HasPassword && strings.EqualFold(c.UnderlyingRemote, driveName) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectRescueRemote(insp RcloneInspection, chosenDrive, prefRescue string) (string, error) {
+	if prefRescue != "" {
+		for _, c := range insp.Crypts {
+			if !strings.EqualFold(c.Name, prefRescue) {
+				continue
+			}
+			if !c.HasPassword {
+				return "", fmt.Errorf("加密抢救远端 %q 缺少 password 字段", c.Name)
+			}
+			return c.Name, nil
+		}
+		return "", fmt.Errorf("在 rclone.conf 中未找到加密远端 %q", prefRescue)
+	}
+
+	var matching []RcloneCryptCandidate
+	for _, c := range insp.Crypts {
+		if c.HasPassword && strings.EqualFold(c.UnderlyingRemote, chosenDrive) {
+			matching = append(matching, c)
+		}
+	}
+	if len(matching) == 0 {
+		return "", nil
+	}
+	for _, c := range matching {
+		low := strings.ToLower(c.Name + " " + c.RemotePath)
+		if strings.Contains(low, "rescue") || strings.Contains(low, "comfy") {
+			return c.Name, nil
+		}
+	}
+	return matching[0].Name, nil
 }
 
 // ExtractDriveOAuth extracts OAuth client credentials and refresh token for a Google Drive

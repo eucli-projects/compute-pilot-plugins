@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import datetime
 import json
 import os
@@ -28,7 +29,8 @@ def find_tbe_addr() -> str:
             if not pid.isdigit():
                 continue
             try:
-                raw = open(f"/proc/{pid}/environ", "rb").read()
+                with open(f"/proc/{pid}/environ", "rb") as env_fp:
+                    raw = env_fp.read()
                 for entry in raw.split(b"\x00"):
                     if entry.startswith(b"TBE_RUNTIME_ADDR="):
                         val = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
@@ -55,10 +57,8 @@ def comfy_is_busy() -> bool:
 def latest_activity_mtime() -> float:
     latest = 0.0
     if os.path.exists(HEARTBEAT_FILE):
-        try:
+        with contextlib.suppress(Exception):
             latest = max(latest, os.path.getmtime(HEARTBEAT_FILE))
-        except Exception:
-            pass
     if os.path.isdir(OUTPUT_DIR):
         try:
             for root, _, files in os.walk(OUTPUT_DIR):
@@ -233,10 +233,8 @@ def unassign_runtime() -> None:
 def main() -> None:
     cfg = {}
     if os.path.exists(BOOT_CFG_PATH):
-        try:
-            cfg = json.load(open(BOOT_CFG_PATH, "r", encoding="utf-8"))
-        except Exception:
-            pass
+        with contextlib.suppress(Exception), open(BOOT_CFG_PATH, "r", encoding="utf-8") as cfg_fp:
+            cfg = json.load(cfg_fp)
 
     idle_limit = int(cfg.get("remote_idle_seconds", 780))
     grace_limit = int(cfg.get("remote_grace_seconds", 600))

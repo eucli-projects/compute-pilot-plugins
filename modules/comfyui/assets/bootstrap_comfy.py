@@ -1,4 +1,5 @@
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -243,10 +244,8 @@ def _dir_size_bytes(root: str) -> int:
     total = 0
     for r, _, files in os.walk(root):
         for fn in files:
-            try:
+            with contextlib.suppress(OSError):
                 total += os.path.getsize(os.path.join(r, fn))
-            except OSError:
-                pass
     return total
 
 
@@ -426,7 +425,6 @@ def start_comfyui() -> None:
     comfy_log_path = "/tmp/comfyui.log"
     if os.path.exists(comfy_log_path):
         os.remove(comfy_log_path)
-    log_fp = open(comfy_log_path, "ab")
     cmd = [
         sys.executable, "main.py",
         "--listen", "127.0.0.1",
@@ -434,14 +432,15 @@ def start_comfyui() -> None:
         "--disable-auto-launch",
     ]
     log(f"Starting ComfyUI: {' '.join(cmd)}")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=COMFY_DIR,
-        stdin=subprocess.DEVNULL,
-        stdout=log_fp,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    with open(comfy_log_path, "ab") as log_fp:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=COMFY_DIR,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
 
     read_pos = 0
     deadline = time.time() + 180
@@ -479,7 +478,8 @@ def start_watchdog(watchdog_code: str) -> None:
     pid_file = "/tmp/watchdog.pid"
     if os.path.exists(pid_file):
         try:
-            old_pid = int(open(pid_file).read().strip())
+            with open(pid_file, encoding="utf-8") as pid_fp:
+                old_pid = int(pid_fp.read().strip())
             os.kill(old_pid, 0)
             log(f"Watchdog already running (pid={old_pid})")
             return
@@ -494,17 +494,17 @@ def start_watchdog(watchdog_code: str) -> None:
         log("WARNING: /tmp/watchdog.py missing; skipping remote watchdog.")
         return
 
-    log_fp = open("/tmp/watchdog.log", "ab")
     env = os.environ.copy()
     env.pop("HF_TOKEN", None)
-    proc = subprocess.Popen(
-        [sys.executable, "/tmp/watchdog.py"],
-        stdin=subprocess.DEVNULL,
-        stdout=log_fp,
-        stderr=subprocess.STDOUT,
-        env=env,
-        start_new_session=True,
-    )
+    with open("/tmp/watchdog.log", "ab") as log_fp:
+        proc = subprocess.Popen(
+            [sys.executable, "/tmp/watchdog.py"],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
     with open(pid_file, "w", encoding="utf-8") as f:
         f.write(str(proc.pid))
     log(f"Remote watchdog started (pid={proc.pid}, TBE_RUNTIME_ADDR={'SET' if env.get('TBE_RUNTIME_ADDR') else 'UNSET'})")

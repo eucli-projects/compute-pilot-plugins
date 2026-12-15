@@ -242,45 +242,9 @@ func PullEncryptedRescue(ctx context.Context, rcloneBin, rcloneConf, rescueRemot
 		return nil, fmt.Errorf("read rescue crypt config: %w", err)
 	}
 	if rescueInfo != nil {
-		encStage := filepath.Join(rescuedDir, ".enc_stage")
-		_ = os.MkdirAll(encStage, 0o755)
-		encSrc := rescueInfo.UnderlyingRemote + ":" + strings.Trim(rescueInfo.RemotePath, "/") + "/rescue"
-		args := []string{}
-		if strings.TrimSpace(rcloneConf) != "" {
-			args = append(args, "--config", rcloneConf)
+		if err := pullAndDecryptRescueStage(ctx, rcloneBin, rcloneConf, rescuedDir, rescueInfo); err != nil {
+			return nil, err
 		}
-		args = append(args, "move", encSrc, encStage, "--include", "*.cenc", "--transfers", "4")
-		cmd := exec.CommandContext(ctx, rcloneBin, args...)
-		var buf bytes.Buffer
-		cmd.Stdout = &buf
-		cmd.Stderr = &buf
-		if rErr := cmd.Run(); rErr != nil && !strings.Contains(strings.ToLower(buf.String()), "directory not found") {
-			return nil, fmt.Errorf("rclone pull encrypted rescue failed: %w\n%s", rErr, buf.String())
-		}
-		_ = filepath.WalkDir(encStage, func(fpath string, d os.DirEntry, walkErr error) error {
-			if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".cenc") {
-				return nil
-			}
-			raw, rErr := os.ReadFile(fpath)
-			if rErr != nil {
-				return nil
-			}
-			origName, plain, dErr := rescue.DecryptPayload(raw, rescueInfo.KeyB64)
-			if dErr != nil {
-				return nil
-			}
-			safeRel := filepath.Clean(filepath.FromSlash(origName))
-			if strings.HasPrefix(safeRel, "..") || filepath.IsAbs(safeRel) {
-				safeRel = filepath.Base(safeRel)
-			}
-			dst := filepath.Join(rescuedDir, safeRel)
-			_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-			if wErr := os.WriteFile(dst, plain, 0o644); wErr == nil {
-				_ = os.Remove(fpath)
-			}
-			return nil
-		})
-		_ = os.RemoveAll(encStage)
 	}
 
 	var files []string
@@ -297,6 +261,53 @@ func PullEncryptedRescue(ctx context.Context, rcloneBin, rcloneConf, rescueRemot
 		"target_dir":    rescuedDir,
 		"message":       fmt.Sprintf("加密抢救拉取完成（共 %d 个文件）", len(files)),
 	}, nil
+}
+
+func pullAndDecryptRescueStage(ctx context.Context, rcloneBin, rcloneConf, rescuedDir string, rescueInfo *rescue.CryptInfo) error {
+	encStage := filepath.Join(rescuedDir, ".enc_stage")
+	_ = os.MkdirAll(encStage, 0o755)
+	defer func() { _ = os.RemoveAll(encStage) }()
+
+	encSrc := rescueInfo.UnderlyingRemote + ":" + strings.Trim(rescueInfo.RemotePath, "/") + "/rescue"
+	var args []string
+	if strings.TrimSpace(rcloneConf) != "" {
+		args = append(args, "--config", rcloneConf)
+	}
+	args = append(args, "move", encSrc, encStage, "--include", "*.cenc", "--transfers", "4")
+	cmd := exec.CommandContext(ctx, rcloneBin, args...)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if rErr := cmd.Run(); rErr != nil && !strings.Contains(strings.ToLower(buf.String()), "directory not found") {
+		return fmt.Errorf("rclone pull encrypted rescue failed: %w\n%s", rErr, buf.String())
+	}
+	_ = filepath.WalkDir(encStage, func(fpath string, d os.DirEntry, walkErr error) error {
+		if walkErr == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".cenc") {
+			decryptSingleRescueFile(fpath, rescuedDir, rescueInfo.KeyB64)
+		}
+		return nil
+	})
+	return nil
+}
+
+func decryptSingleRescueFile(fpath, rescuedDir, keyB64 string) {
+	raw, err := os.ReadFile(fpath)
+	if err != nil {
+		return
+	}
+	origName, plain, err := rescue.DecryptPayload(raw, keyB64)
+	if err != nil {
+		return
+	}
+	safeRel := filepath.Clean(filepath.FromSlash(origName))
+	if strings.HasPrefix(safeRel, "..") || filepath.IsAbs(safeRel) {
+		safeRel = filepath.Base(safeRel)
+	}
+	dst := filepath.Join(rescuedDir, safeRel)
+	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+	if os.WriteFile(dst, plain, 0o644) == nil {
+		_ = os.Remove(fpath)
+	}
 }
 
 // ScanGoogleDrive inspects <drive_root>/env/* and <drive_root>/models/loras using pure Go Drive REST API v3.
@@ -339,63 +350,97 @@ func ScanGoogleDriveWithOAuth(ctx context.Context, oauth *rescue.DriveOAuth, dri
 		return snap, err
 	}
 
-	if envID, err := driveFindChildFolder(ctx, cli, token, rootID, "env"); err == nil && envID != "" {
-		profFolders, err := driveListChildren(ctx, cli, token, envID, true)
-		if err == nil {
-			for _, pf := range profFolders {
-				pa := DriveProfileAssets{Profile: pf.Name, Bundles: []DriveBundleFile{}}
-				files, fErr := driveListChildren(ctx, cli, token, pf.ID, false)
-				if fErr != nil {
-					continue
-				}
-				for _, f := range files {
-					if f.Name == "latest.json" {
-						if txt, dErr := driveDownloadText(ctx, cli, token, f.ID); dErr == nil {
-							var mf struct {
-								Latest  string   `json:"latest"`
-								History []string `json:"history"`
-							}
-							if json.Unmarshal([]byte(txt), &mf) == nil {
-								pa.Latest = mf.Latest
-								pa.History = mf.History
-							}
-						}
-					} else if strings.HasSuffix(strings.ToLower(f.Name), ".tar") {
-						sz, _ := strconv.ParseInt(f.Size, 10, 64)
-						pa.Bundles = append(pa.Bundles, DriveBundleFile{
-							Name:       f.Name,
-							SizeBytes:  sz,
-							ModifiedAt: f.ModifiedTime,
-						})
-					}
-				}
-				for i := range pa.Bundles {
-					if pa.Bundles[i].Name == pa.Latest {
-						pa.Bundles[i].IsLatest = true
-					}
-				}
-				sort.Slice(pa.Bundles, func(i, j int) bool { return pa.Bundles[i].Name > pa.Bundles[j].Name })
-				snap.Profiles = append(snap.Profiles, pa)
-			}
-		}
-	}
-
-	if modelsID, err := driveFindChildFolder(ctx, cli, token, rootID, "models"); err == nil && modelsID != "" {
-		if lorasID, err := driveFindChildFolder(ctx, cli, token, modelsID, "loras"); err == nil && lorasID != "" {
-			if files, err := driveListChildren(ctx, cli, token, lorasID, false); err == nil {
-				for _, f := range files {
-					sz, _ := strconv.ParseInt(f.Size, 10, 64)
-					snap.PrivateLoRA = append(snap.PrivateLoRA, DriveBundleFile{
-						Name:       f.Name,
-						SizeBytes:  sz,
-						ModifiedAt: f.ModifiedTime,
-					})
-				}
-			}
-		}
-	}
+	snap.Profiles = scanDriveEnvProfiles(ctx, cli, token, rootID)
+	snap.PrivateLoRA = scanDrivePrivateLoRAs(ctx, cli, token, rootID)
 
 	return snap, nil
+}
+
+func scanDriveEnvProfiles(ctx context.Context, cli *http.Client, token, rootID string) []DriveProfileAssets {
+	out := []DriveProfileAssets{}
+	envID, err := driveFindChildFolder(ctx, cli, token, rootID, "env")
+	if err != nil || envID == "" {
+		return out
+	}
+	profFolders, err := driveListChildren(ctx, cli, token, envID, true)
+	if err != nil {
+		return out
+	}
+	for _, pf := range profFolders {
+		if pa, ok := scanOneDriveProfile(ctx, cli, token, pf); ok {
+			out = append(out, pa)
+		}
+	}
+	return out
+}
+
+func scanOneDriveProfile(ctx context.Context, cli *http.Client, token string, pf driveItem) (DriveProfileAssets, bool) {
+	files, err := driveListChildren(ctx, cli, token, pf.ID, false)
+	if err != nil {
+		return DriveProfileAssets{}, false
+	}
+	pa := DriveProfileAssets{Profile: pf.Name, Bundles: []DriveBundleFile{}}
+	for _, f := range files {
+		if f.Name == "latest.json" {
+			pa.Latest, pa.History = parseDriveLatestManifest(ctx, cli, token, f.ID)
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(f.Name), ".tar") {
+			sz, _ := strconv.ParseInt(f.Size, 10, 64)
+			pa.Bundles = append(pa.Bundles, DriveBundleFile{
+				Name:       f.Name,
+				SizeBytes:  sz,
+				ModifiedAt: f.ModifiedTime,
+			})
+		}
+	}
+	for i := range pa.Bundles {
+		if pa.Bundles[i].Name == pa.Latest {
+			pa.Bundles[i].IsLatest = true
+		}
+	}
+	sort.Slice(pa.Bundles, func(i, j int) bool { return pa.Bundles[i].Name > pa.Bundles[j].Name })
+	return pa, true
+}
+
+func parseDriveLatestManifest(ctx context.Context, cli *http.Client, token, fileID string) (string, []string) {
+	txt, err := driveDownloadText(ctx, cli, token, fileID)
+	if err != nil {
+		return "", nil
+	}
+	var mf struct {
+		Latest  string   `json:"latest"`
+		History []string `json:"history"`
+	}
+	if json.Unmarshal([]byte(txt), &mf) != nil {
+		return "", nil
+	}
+	return mf.Latest, mf.History
+}
+
+func scanDrivePrivateLoRAs(ctx context.Context, cli *http.Client, token, rootID string) []DriveBundleFile {
+	out := []DriveBundleFile{}
+	modelsID, err := driveFindChildFolder(ctx, cli, token, rootID, "models")
+	if err != nil || modelsID == "" {
+		return out
+	}
+	lorasID, err := driveFindChildFolder(ctx, cli, token, modelsID, "loras")
+	if err != nil || lorasID == "" {
+		return out
+	}
+	files, err := driveListChildren(ctx, cli, token, lorasID, false)
+	if err != nil {
+		return out
+	}
+	for _, f := range files {
+		sz, _ := strconv.ParseInt(f.Size, 10, 64)
+		out = append(out, DriveBundleFile{
+			Name:       f.Name,
+			SizeBytes:  sz,
+			ModifiedAt: f.ModifiedTime,
+		})
+	}
+	return out
 }
 
 type driveItem struct {
@@ -422,7 +467,7 @@ func exchangeDriveToken(ctx context.Context, cli *http.Client, oauth *rescue.Dri
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
 		return "", fmt.Errorf("oauth token exchange status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
@@ -488,7 +533,7 @@ func driveQuery(ctx context.Context, cli *http.Client, token, q string, pageSize
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
 		return nil, fmt.Errorf("drive list status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
@@ -512,7 +557,7 @@ func driveDownloadBytes(ctx context.Context, cli *http.Client, token, fileID str
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
 		return nil, fmt.Errorf("drive download status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
@@ -538,7 +583,7 @@ func driveDeleteFile(ctx context.Context, cli *http.Client, token, fileID string
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == http.StatusNotFound {
 		return nil
