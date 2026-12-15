@@ -8,5 +8,5 @@ var BootstrapComfyPy string
 //go:embed build_drive_assets.py
 var BuildDriveAssetsPy string
 
-//go:embed pull_models.py
-var PullModelsPy string
+//go:embed model_agent.py
+var ModelAgentPy string

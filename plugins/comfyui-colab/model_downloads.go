@@ -1,10 +1,15 @@
 package comfyuicolab
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"path"
 	"sort"
@@ -12,7 +17,6 @@ import (
 	"time"
 
 	"compute-pilot-plugins/internal/protocol"
-	"compute-pilot-plugins/modules/colab"
 	"compute-pilot-plugins/modules/comfyui"
 )
 
@@ -23,7 +27,8 @@ const (
 	ModelStatusDone        = "done"
 	ModelStatusFailed      = "failed"
 
-	modelProgressPrefix = "CP_MODEL_PROGRESS "
+	remoteModelAgentPort = 18199
+	modelProgressPrefix  = "CP_MODEL_PROGRESS "
 )
 
 // ModelDownloadProgress represents the live state of one model weight being downloaded onto a running VM.
@@ -57,25 +62,52 @@ type PullModelsResult struct {
 	ModelDownloads []ModelDownloadProgress `json:"model_downloads"`
 }
 
+type agentPullRequest struct {
+	Models  []comfyui.ModelSource `json:"models"`
+	HFToken string                `json:"hf_token,omitempty"`
+}
+
+type agentPullResponse struct {
+	Enqueued  []string                `json:"enqueued"`
+	Skipped   []string                `json:"skipped"`
+	Downloads []ModelDownloadProgress `json:"downloads"`
+	Error     string                  `json:"error,omitempty"`
+}
+
+type agentStatusResponse struct {
+	Downloads   []ModelDownloadProgress `json:"downloads"`
+	ActiveCount int                     `json:"active_count"`
+	Error       string                  `json:"error,omitempty"`
+}
+
+func generateModelAgentToken() string {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("tok-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+func allocateEphemeralLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = ln.Close() }()
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || addr.Port <= 0 {
+		return 0, fmt.Errorf("failed to resolve ephemeral loopback port")
+	}
+	return addr.Port, nil
+}
+
 func modelDownloadKey(subdir, filename string) string {
 	return strings.ToLower(strings.TrimSpace(subdir)) + "/" + strings.ToLower(strings.TrimSpace(filename))
 }
 
-// ParseModelProgressLine parses and clamps a structured CP_MODEL_PROGRESS stdout line from pull_models.py.
-func ParseModelProgressLine(line string) (ModelDownloadProgress, bool) {
-	idx := strings.Index(line, modelProgressPrefix)
-	if idx < 0 {
-		return ModelDownloadProgress{}, false
-	}
-	rawJSON := strings.TrimSpace(line[idx+len(modelProgressPrefix):])
-	var ev ModelDownloadProgress
-	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
-		return ModelDownloadProgress{}, false
-	}
+// NormalizeModelDownloadProgress clamps percent/metrics and normalizes subdir & status invariants.
+func NormalizeModelDownloadProgress(ev ModelDownloadProgress) ModelDownloadProgress {
 	ev.Filename = strings.TrimSpace(ev.Filename)
-	if ev.Filename == "" {
-		return ModelDownloadProgress{}, false
-	}
 	normSub, err := comfyui.NormalizeSubdir(ev.Subdir)
 	if err != nil {
 		normSub = "checkpoints"
@@ -103,8 +135,29 @@ func ParseModelProgressLine(line string) (ModelDownloadProgress, bool) {
 	if ev.Status == ModelStatusQueued {
 		ev.Percent = 0
 	}
+	if strings.TrimSpace(ev.UpdatedAt) == "" {
+		ev.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	return ev
+}
+
+// ParseModelProgressLine parses and clamps a structured CP_MODEL_PROGRESS JSON line.
+func ParseModelProgressLine(line string) (ModelDownloadProgress, bool) {
+	idx := strings.Index(line, modelProgressPrefix)
+	if idx < 0 {
+		return ModelDownloadProgress{}, false
+	}
+	rawJSON := strings.TrimSpace(line[idx+len(modelProgressPrefix):])
+	var ev ModelDownloadProgress
+	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
+		return ModelDownloadProgress{}, false
+	}
+	ev.Filename = strings.TrimSpace(ev.Filename)
+	if ev.Filename == "" {
+		return ModelDownloadProgress{}, false
+	}
 	ev.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	return ev, true
+	return NormalizeModelDownloadProgress(ev), true
 }
 
 func normalizeModelDownloadStatus(raw string) string {
@@ -153,6 +206,10 @@ func (p *Plugin) hasActiveModelDownloads(inst *runningInstance) bool {
 	}
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
+	return hasActiveModelDownloadsLocked(inst)
+}
+
+func hasActiveModelDownloadsLocked(inst *runningInstance) bool {
 	if len(inst.dlQueue) > 0 || inst.dlWorkerRunning {
 		return true
 	}
@@ -204,8 +261,8 @@ func (p *Plugin) resolvePullModelsList(profCfg comfyui.ProfileOptions, params Pu
 }
 
 // EnqueueModelDownloads queues one or more models for detached asynchronous background download
-// on an active instance, deduplicating models already queued/downloading/done/cached while allowing
-// previously failed models to be retried cleanly.
+// via the persistent SSH-forwarded model agent on an active instance, deduplicating models
+// already queued/downloading/done/cached while allowing previously failed models to be retried.
 func (p *Plugin) EnqueueModelDownloads(instID string, models []comfyui.ModelSource) (PullModelsResult, error) {
 	inst, err := p.findActiveInstance(instID)
 	if err != nil {
@@ -329,8 +386,27 @@ func (p *Plugin) runModelDownloadWorker(inst *runningInstance) {
 }
 
 func (p *Plugin) executeModelDownloadBatch(ctx context.Context, inst *runningInstance, batch []comfyui.ModelSource) {
+	if p.modelPullOverride != nil {
+		p.executeModelDownloadBatchOverride(ctx, inst, batch)
+		return
+	}
+
+	downloads, err := p.submitBatchToModelAgent(ctx, inst, batch)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		p.failModelBatch(inst, batch, err)
+		return
+	}
+	p.applyRemoteDownloadSnapshot(inst, downloads)
+	p.ensureModelAgentPoller(inst)
+}
+
+func (p *Plugin) executeModelDownloadBatchOverride(ctx context.Context, inst *runningInstance, batch []comfyui.ModelSource) {
 	var lastEmit time.Time
 	emit := func(ev ModelDownloadProgress) {
+		ev = NormalizeModelDownloadProgress(ev)
 		key := modelDownloadKey(ev.Subdir, ev.Filename)
 		inst.mu.Lock()
 		if inst.downloads == nil {
@@ -356,76 +432,298 @@ func (p *Plugin) executeModelDownloadBatch(ctx context.Context, inst *runningIns
 		}
 	}
 
-	var err error
-	if p.modelPullOverride != nil {
-		err = p.modelPullOverride(ctx, inst, batch, emit)
-	} else {
-		err = p.execRemoteModelDownloadBatch(ctx, inst, batch, emit)
+	if err := p.modelPullOverride(ctx, inst, batch, emit); err != nil && ctx.Err() == nil {
+		p.failModelBatch(inst, batch, err)
+	}
+}
+
+func (p *Plugin) failModelBatch(inst *runningInstance, batch []comfyui.ModelSource, err error) {
+	p.emitLog(inst.id, "[models]", fmt.Sprintf("model download batch error: %v", err))
+	inst.mu.Lock()
+	for _, m := range batch {
+		key := modelDownloadKey(m.Subdir, m.Filename)
+		if cur, ok := inst.downloads[key]; ok && (cur.Status == ModelStatusQueued || cur.Status == ModelStatusDownloading) {
+			cur.Status = ModelStatusFailed
+			cur.Error = err.Error()
+			cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		}
+	}
+	snap := snapshotDownloadsLocked(inst)
+	instID := inst.id
+	inst.mu.Unlock()
+	p.emitModelProgressEvent(instID, snap)
+	p.notifyChanged()
+}
+
+func (p *Plugin) modelAgentHTTPClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Second}
+}
+
+func (p *Plugin) checkModelAgentHealth(ctx context.Context, agentURL, token string) bool {
+	if strings.TrimSpace(agentURL) == "" || strings.TrimSpace(token) == "" {
+		return false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(agentURL, "/")+"/health", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := p.modelAgentHTTPClient().Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	return resp.StatusCode == http.StatusOK
+}
+
+func (p *Plugin) submitBatchToModelAgent(ctx context.Context, inst *runningInstance, batch []comfyui.ModelSource) ([]ModelDownloadProgress, error) {
+	inst.mu.Lock()
+	agentURL := strings.TrimRight(inst.agentURL, "/")
+	agentToken := inst.agentToken
+	instID := inst.id
+	inst.mu.Unlock()
+
+	if agentURL == "" || agentToken == "" {
+		return nil, fmt.Errorf("SSH model agent endpoint is not initialized for instance %q", instID)
 	}
 
-	if err != nil && ctx.Err() == nil {
-		p.emitLog(inst.id, "[models]", fmt.Sprintf("model download batch error: %v", err))
+	hfTok, _ := p.creds.ResolveHFToken()
+	rawBody, err := json.Marshal(agentPullRequest{
+		Models:  batch,
+		HFToken: hfTok,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	client := p.modelAgentHTTPClient()
+	var lastErr error
+	backoffs := []time.Duration{time.Second, 2 * time.Second, 3 * time.Second, 3 * time.Second, 4 * time.Second}
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		downloads, statusCode, callErr := doAgentPullRequest(ctx, client, agentURL+"/pull", agentToken, rawBody)
+		if callErr == nil {
+			return downloads, nil
+		}
+		lastErr = callErr
+		// 4xx errors are terminal request errors; only retry transport / 5xx errors (e.g. tunnel reconnecting).
+		if statusCode >= 400 && statusCode < 500 {
+			return nil, callErr
+		}
+		if attempt >= len(backoffs) {
+			break
+		}
+		p.emitLog(instID, "[models]", fmt.Sprintf("SSH model agent submit attempt %d failed (%v); retrying...", attempt+1, callErr))
+		if !waitContextDelay(ctx, backoffs[attempt]) {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, fmt.Errorf("SSH model agent unreachable after retries: %w", lastErr)
+}
+
+func doAgentPullRequest(ctx context.Context, client *http.Client, endpoint, token string, rawBody []byte) ([]ModelDownloadProgress, int, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	var parsed agentPullResponse
+	_ = json.Unmarshal(body, &parsed)
+	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
+		msg := strings.TrimSpace(parsed.Error)
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+		}
+		return nil, resp.StatusCode, fmt.Errorf("agent HTTP %d: %s", resp.StatusCode, msg)
+	}
+	return parsed.Downloads, resp.StatusCode, nil
+}
+
+func (p *Plugin) fetchModelAgentStatus(ctx context.Context, client *http.Client, agentURL, token string) (agentStatusResponse, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(agentURL, "/")+"/status", nil)
+	if err != nil {
+		return agentStatusResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return agentStatusResponse{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return agentStatusResponse{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return agentStatusResponse{}, fmt.Errorf("agent status HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var parsed agentStatusResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return agentStatusResponse{}, err
+	}
+	return parsed, nil
+}
+
+func (p *Plugin) ensureModelAgentPoller(inst *runningInstance) {
+	inst.mu.Lock()
+	if inst.dlPollRunning || inst.stopRequested || inst.state != protocol.StateReady {
+		inst.mu.Unlock()
+		return
+	}
+	inst.dlPollRunning = true
+	rtCtx := inst.runtimeCtx
+	if rtCtx == nil {
+		rtCtx = p.baseLifecycleContext()
+	}
+	inst.mu.Unlock()
+
+	go p.runModelAgentPollLoop(rtCtx, inst)
+}
+
+func (p *Plugin) runModelAgentPollLoop(ctx context.Context, inst *runningInstance) {
+	cleared := false
+	defer func() {
+		if !cleared {
+			inst.mu.Lock()
+			inst.dlPollRunning = false
+			inst.mu.Unlock()
+		}
+	}()
+
+	client := p.modelAgentHTTPClient()
+	consecutiveErrs := 0
+	for {
 		inst.mu.Lock()
-		for _, m := range batch {
-			key := modelDownloadKey(m.Subdir, m.Filename)
-			if cur, ok := inst.downloads[key]; ok && (cur.Status == ModelStatusQueued || cur.Status == ModelStatusDownloading) {
-				cur.Status = ModelStatusFailed
-				cur.Error = err.Error()
-				cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		agentURL := inst.agentURL
+		agentToken := inst.agentToken
+		instID := inst.id
+		stop := inst.stopRequested || inst.state != protocol.StateReady
+		stillActive := hasActiveModelDownloadsLocked(inst)
+		if stop || ctx.Err() != nil || !stillActive || agentURL == "" {
+			inst.dlPollRunning = false
+			cleared = true
+			inst.mu.Unlock()
+			return
+		}
+		inst.mu.Unlock()
+
+		st, err := p.fetchModelAgentStatus(ctx, client, agentURL, agentToken)
+		if err != nil {
+			consecutiveErrs++
+			if consecutiveErrs == 1 || consecutiveErrs%10 == 0 {
+				p.emitLog(instID, "[models]", fmt.Sprintf("waiting for SSH model agent status reconnect (%v)", err))
+			}
+			if !waitContextDelay(ctx, 2*time.Second) {
+				return
+			}
+			continue
+		}
+		if consecutiveErrs > 0 {
+			p.emitLog(instID, "[models]", "SSH model agent connection restored; resuming progress stream")
+			consecutiveErrs = 0
+		}
+
+		p.applyRemoteDownloadSnapshot(inst, st.Downloads)
+
+		inst.mu.Lock()
+		if st.ActiveCount == 0 && !hasActiveModelDownloadsLocked(inst) {
+			inst.dlPollRunning = false
+			cleared = true
+			inst.mu.Unlock()
+			return
+		}
+		inst.mu.Unlock()
+		if !waitContextDelay(ctx, 750*time.Millisecond) {
+			return
+		}
+	}
+}
+
+func (p *Plugin) applyRemoteDownloadSnapshot(inst *runningInstance, items []ModelDownloadProgress) {
+	if len(items) == 0 {
+		return
+	}
+	changed := false
+	terminalTransition := false
+
+	inst.mu.Lock()
+	if inst.downloads == nil {
+		inst.downloads = make(map[string]*ModelDownloadProgress)
+	}
+	for _, raw := range items {
+		ev := NormalizeModelDownloadProgress(raw)
+		if ev.Filename == "" {
+			continue
+		}
+		key := modelDownloadKey(ev.Subdir, ev.Filename)
+		prev, exists := inst.downloads[key]
+		if exists && ev.URL == "" {
+			ev.URL = prev.URL
+		}
+		if !exists || progressMeaningfullyChanged(*prev, ev) {
+			changed = true
+			if !exists || (prev.Status != ev.Status && isTerminalModelStatus(ev.Status)) {
+				terminalTransition = true
 			}
 		}
-		snap := snapshotDownloadsLocked(inst)
-		instID := inst.id
-		inst.mu.Unlock()
+		cp := ev
+		inst.downloads[key] = &cp
+		if ev.Status == ModelStatusQueued || ev.Status == ModelStatusDownloading {
+			inst.lastActivityAt = time.Now()
+		}
+	}
+	snap := snapshotDownloadsLocked(inst)
+	instID := inst.id
+	inst.mu.Unlock()
+
+	if changed {
 		p.emitModelProgressEvent(instID, snap)
+	}
+	if terminalTransition {
 		p.notifyChanged()
 	}
 }
 
-func (p *Plugin) execRemoteModelDownloadBatch(
-	ctx context.Context,
-	inst *runningInstance,
-	batch []comfyui.ModelSource,
-	emit func(ModelDownloadProgress),
-) error {
-	inst.mu.Lock()
-	accountID := inst.accountID
-	sessionName := inst.sessionName
-	instID := inst.id
-	inst.mu.Unlock()
+func progressMeaningfullyChanged(a, b ModelDownloadProgress) bool {
+	return a.Status != b.Status ||
+		a.Percent != b.Percent ||
+		a.DownloadedBytes != b.DownloadedBytes ||
+		a.TotalBytes != b.TotalBytes ||
+		a.SpeedMBps != b.SpeedMBps ||
+		a.Error != b.Error
+}
 
-	instCli, _, _, err := p.resolveColabClient(accountID)
-	if err != nil {
-		return err
+func isTerminalModelStatus(st string) bool {
+	return st == ModelStatusDone || st == ModelStatusCached || st == ModelStatusFailed
+}
+
+func waitContextDelay(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
-	cfgPayload := map[string]any{
-		"models":      batch,
-		"concurrency": 3,
-	}
-	rawCfg, err := json.Marshal(cfgPayload)
-	if err != nil {
-		return err
-	}
-	remoteCfgPath := fmt.Sprintf("/tmp/pull_models_%d.json", time.Now().UnixNano())
-	if err := instCli.Upload(ctx, sessionName, []colab.UploadItem{
-		{RemotePath: remoteCfgPath, Content: string(rawCfg)},
-	}); err != nil {
-		return err
-	}
-	envMap := map[string]string{
-		"CP_PULL_CFG": remoteCfgPath,
-	}
-	if hf, _ := p.creds.ResolveHFToken(); hf != "" {
-		envMap["HF_TOKEN"] = hf
-	}
-	_, execErr := instCli.Exec(ctx, sessionName, comfyui.PullModelsScript(), 3600, envMap, "[models]", func(prefix, line string) {
-		if ev, ok := ParseModelProgressLine(line); ok {
-			emit(ev)
-			return
-		}
-		p.emitLog(instID, prefix, line)
-	})
-	return execErr
 }
 
 func (p *Plugin) emitModelProgressEvent(instID string, downloads []ModelDownloadProgress) {

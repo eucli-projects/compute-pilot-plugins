@@ -9,7 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -406,4 +409,272 @@ func TestProperty_ModelDownloadProgressInvariants(t *testing.T) {
 	if _, ok := ParseModelProgressLine("CP_MODEL_PROGRESS {not-json"); ok {
 		t.Fatal("malformed JSON progress line unexpectedly parsed")
 	}
+}
+
+// TestSSHModelAgent_RealPythonAgentEndToEndInitialAppendAndRetry runs the ACTUAL embedded
+// Python model_agent.py HTTP daemon against the ACTUAL Go Plugin HTTP client (zero transport
+// mocks!) and verifies:
+//  1. Unauthorized / wrong-token requests are rejected with HTTP 401;
+//  2. Initial post-boot download runs over HTTP, writes exact bytes, and touches heartbeat;
+//  3. Appending a new model AFTER the poller goes idle (45-min-later scenario) starts immediately
+//     without ever invoking colab exec or getting stuck in `queued`;
+//  4. A 404 download fails cleanly without wedging subsequent CLI pulls, and retrying succeeds
+//     once the source becomes healthy.
+func TestSSHModelAgent_RealPythonAgentEndToEndInitialAppendAndRetry(t *testing.T) {
+	pyBin, err := exec.LookPath("python")
+	if err != nil {
+		pyBin, err = exec.LookPath("python3")
+		if err != nil {
+			t.Skip("python interpreter not available for live model_agent integration test")
+		}
+	}
+
+	// Serve deterministic ~1.2 MiB model payloads over local HTTP (simulating CDN/HF weights).
+	baseBytes := bytes.Repeat([]byte("A"), 1200*1024)
+	extraBytes := bytes.Repeat([]byte("B"), 1250*1024)
+	loraBytes := bytes.Repeat([]byte("C"), 1100*1024)
+	var flakyOK atomic.Bool
+
+	weightSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/base_model.safetensors":
+			w.Header().Set("Content-Length", strconv.Itoa(len(baseBytes)))
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(baseBytes)
+			}
+		case "/silvermoon_extra.safetensors":
+			w.Header().Set("Content-Length", strconv.Itoa(len(extraBytes)))
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(extraBytes)
+			}
+		case "/good_lora.safetensors":
+			w.Header().Set("Content-Length", strconv.Itoa(len(loraBytes)))
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(loraBytes)
+			}
+		case "/flaky_model.safetensors":
+			if !flakyOK.Load() {
+				http.Error(w, "temporary 404", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(loraBytes)))
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(loraBytes)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer weightSrv.Close()
+
+	// Write the real embedded model_agent.py to a temp workspace and spawn it on an ephemeral port.
+	tmpDir := t.TempDir()
+	comfyDir := filepath.Join(tmpDir, "ComfyUI")
+	hbFile := filepath.Join(tmpDir, "gateway_heartbeat")
+	scriptPath := filepath.Join(tmpDir, "model_agent.py")
+	if err := os.WriteFile(scriptPath, []byte(comfyui.ModelAgentScript()), 0o600); err != nil {
+		t.Fatalf("write model_agent.py: %v", err)
+	}
+	agentPort, err := allocateEphemeralLoopbackPort()
+	if err != nil {
+		t.Fatalf("allocate agent port: %v", err)
+	}
+	agentToken := generateModelAgentToken()
+	agentURL := fmt.Sprintf("http://127.0.0.1:%d", agentPort)
+
+	agentCtx, stopAgent := context.WithCancel(context.Background())
+	defer stopAgent()
+	cmd := exec.CommandContext(agentCtx, pyBin, scriptPath)
+	cmd.Env = append(os.Environ(),
+		"CP_AGENT_PORT="+strconv.Itoa(agentPort),
+		"CP_AGENT_TOKEN="+agentToken,
+		"CP_COMFY_DIR="+comfyDir,
+		"CP_HEARTBEAT_FILE="+hbFile,
+		"CP_AGENT_CFG="+filepath.Join(tmpDir, "unused_cfg.json"),
+	)
+	var agentLogs bytes.Buffer
+	cmd.Stdout = &agentLogs
+	cmd.Stderr = &agentLogs
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start real python model_agent.py: %v", err)
+	}
+	defer func() {
+		stopAgent()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	ev := &recordingEvents{}
+	p := newTestPlugin(t, ev)
+
+	// Wait for real model_agent.py /health to become ready.
+	readyDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(readyDeadline) {
+		if p.checkModelAgentHealth(context.Background(), agentURL, agentToken) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !p.checkModelAgentHealth(context.Background(), agentURL, agentToken) {
+		t.Fatalf("real model_agent.py failed to become healthy at %s; logs:\n%s", agentURL, agentLogs.String())
+	}
+
+	// 1. Verify Bearer token auth strictly blocks missing / wrong tokens.
+	for _, tc := range []struct {
+		name string
+		auth string
+	}{
+		{"missing", ""},
+		{"wrong", "Bearer wrong-token"},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, agentURL+"/status", nil)
+		if tc.auth != "" {
+			req.Header.Set("Authorization", tc.auth)
+		}
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			t.Fatalf("auth check (%s) failed: %v", tc.name, reqErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("auth check (%s): expected 401, got %d", tc.name, resp.StatusCode)
+		}
+	}
+
+	// Register catalog models pointing at our local weight server.
+	for _, m := range []comfyui.CatalogModel{
+		{Profile: "image", Filename: "base_model.safetensors", Subdir: "diffusion_models", URL: weightSrv.URL + "/base_model.safetensors", Default: true},
+		{Profile: "image", Filename: "silvermoon_extra.safetensors", Subdir: "diffusion_models", URL: weightSrv.URL + "/silvermoon_extra.safetensors"},
+		{Profile: "image", Filename: "good_lora.safetensors", Subdir: "loras", URL: weightSrv.URL + "/good_lora.safetensors"},
+	} {
+		if _, err := p.models.Add(m); err != nil {
+			t.Fatalf("add catalog model %s: %v", m.Filename, err)
+		}
+	}
+
+	// Wire Plugin bootOverride to point the running instance directly at the real Python agent
+	// (with p.modelPullOverride == nil so the REAL SSH-HTTP path executes end-to-end!).
+	p.bootOverride = func(ctx context.Context, inst *runningInstance, profName string, profCfg comfyui.ProfileOptions, params StartParams) (string, *float64, float64, error) {
+		inst.mu.Lock()
+		inst.agentPort = agentPort
+		inst.agentURL = agentURL
+		inst.agentToken = agentToken
+		inst.mu.Unlock()
+		return inst.sessionName, nil, 2.73, nil
+	}
+
+	rawStart, _ := json.Marshal(StartParams{
+		Profile:        "image",
+		Hardware:       "L4",
+		SelectedModels: []string{"base_model.safetensors"},
+	})
+	if _, err := p.Start(context.Background(), protocol.StartRequest{
+		PluginID:   "comfyui-colab",
+		InstanceID: "primary",
+		Params:     rawStart,
+	}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	waitStatus := func(filename, wantStatus string, timeout time.Duration) ModelDownloadProgress {
+		t.Helper()
+		dl := time.Now().Add(timeout)
+		for time.Now().Before(dl) {
+			for _, inst := range p.richInstances() {
+				for _, item := range inst.ModelDownloads {
+					if item.Filename == filename && item.Status == wantStatus {
+						return item
+					}
+				}
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s -> %s; current=%+v; agent logs:\n%s", filename, wantStatus, p.richInstances(), agentLogs.String())
+		return ModelDownloadProgress{}
+	}
+
+	// 2. Initial post-boot download completes cleanly, writes exact bytes, and touches heartbeat.
+	baseDone := waitStatus("base_model.safetensors", ModelStatusDone, 10*time.Second)
+	if baseDone.DownloadedBytes != int64(len(baseBytes)) || baseDone.Percent != 100 {
+		t.Fatalf("unexpected base_model final stats: %+v", baseDone)
+	}
+	gotBase, err := os.ReadFile(filepath.Join(comfyDir, "models", "diffusion_models", "base_model.safetensors"))
+	if err != nil || !bytes.Equal(gotBase, baseBytes) {
+		t.Fatalf("base_model disk verification failed: err=%v len=%d", err, len(gotBase))
+	}
+	if _, err := os.Stat(hbFile); err != nil {
+		t.Fatalf("expected model_agent to touch remote heartbeat file %s: %v", hbFile, err)
+	}
+
+	// Wait until poller goes cleanly idle (simulating 45 minutes later after initial batch finished).
+	idleDeadline := time.Now().Add(5 * time.Second)
+	inst := p.instances["primary"]
+	for time.Now().Before(idleDeadline) {
+		inst.mu.Lock()
+		idle := !inst.dlPollRunning && !inst.dlWorkerRunning
+		inst.mu.Unlock()
+		if idle {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 3. Append a new model via HTTP /instances/models/pull AFTER idle: must start & finish promptly!
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/instances/models/pull", strings.NewReader(`{"instance_id":"primary","selected_models":["silvermoon_extra.safetensors"]}`))
+	p.HTTPHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("append pull HTTP status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	extraDone := waitStatus("silvermoon_extra.safetensors", ModelStatusDone, 10*time.Second)
+	if extraDone.DownloadedBytes != int64(len(extraBytes)) || extraDone.Percent != 100 {
+		t.Fatalf("unexpected silvermoon_extra final stats: %+v", extraDone)
+	}
+	gotExtra, err := os.ReadFile(filepath.Join(comfyDir, "models", "diffusion_models", "silvermoon_extra.safetensors"))
+	if err != nil || !bytes.Equal(gotExtra, extraBytes) {
+		t.Fatalf("silvermoon_extra disk verification failed: err=%v len=%d", err, len(gotExtra))
+	}
+
+	// 4. Failure isolation & retry: 404 fails cleanly without wedging subsequent CLI pull, and retry succeeds!
+	flakyParams, _ := json.Marshal(PullModelsParams{
+		InstanceID: "primary",
+		Models: []comfyui.ModelSource{
+			{Filename: "flaky_model.safetensors", Subdir: "loras", URL: weightSrv.URL + "/flaky_model.safetensors"},
+		},
+	})
+	if _, err := p.Invoke(context.Background(), "pull-models", protocol.ActionRequest{
+		PluginID: "comfyui-colab",
+		Params:   flakyParams,
+	}); err != nil {
+		t.Fatalf("CLI pull-models (flaky) failed: %v", err)
+	}
+	flakyFailed := waitStatus("flaky_model.safetensors", ModelStatusFailed, 10*time.Second)
+	if flakyFailed.Error == "" {
+		t.Fatalf("expected non-empty error on failed 404 model: %+v", flakyFailed)
+	}
+
+	// Subsequent CLI pull must still succeed immediately.
+	goodParams, _ := json.Marshal(PullModelsParams{
+		InstanceID:     "primary",
+		SelectedModels: []string{"good_lora.safetensors"},
+	})
+	if _, err := p.Invoke(context.Background(), "pull-models", protocol.ActionRequest{
+		PluginID: "comfyui-colab",
+		Params:   goodParams,
+	}); err != nil {
+		t.Fatalf("CLI pull-models (good_lora) failed: %v", err)
+	}
+	waitStatus("good_lora.safetensors", ModelStatusDone, 10*time.Second)
+
+	// Flip server from 404 -> 200 and retry flaky_model.safetensors: must recover to done!
+	flakyOK.Store(true)
+	if _, err := p.Invoke(context.Background(), "pull-models", protocol.ActionRequest{
+		PluginID: "comfyui-colab",
+		Params:   flakyParams,
+	}); err != nil {
+		t.Fatalf("CLI pull-models retry failed: %v", err)
+	}
+	waitStatus("flaky_model.safetensors", ModelStatusDone, 10*time.Second)
 }

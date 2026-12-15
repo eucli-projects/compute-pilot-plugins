@@ -46,7 +46,13 @@ type UploadItem struct {
 	RemotePath string
 }
 
-// TunnelSpec describes the SSH command used to forward a remote port to loopback.
+// PortForward specifies an additional local-to-remote loopback TCP forward over the same SSH tunnel.
+type PortForward struct {
+	LocalAddr  string
+	RemotePort int
+}
+
+// TunnelSpec describes the SSH command used to forward remote ports to loopback.
 type TunnelSpec struct {
 	Bin      string
 	Args     []string
@@ -237,12 +243,28 @@ func ParseWhoAmIText(raw string) WhoAmIInfo {
 // BuildTunnelSpec constructs either the configured SSH alias (only for default session on port 8188)
 // or a portable ProxyCommand tunnel supporting arbitrary concurrent sessions and ports.
 func (c *Client) BuildTunnelSpec(session, localURL string, remotePort int) TunnelSpec {
+	return c.BuildTunnelSpecWithForwards(session, localURL, remotePort)
+}
+
+// BuildTunnelSpecWithForwards builds a single SSH tunnel command that forwards the primary
+// ComfyUI port plus any additional loopback forwards (such as the remote model-download agent)
+// over the exact same Colab SSH connection.
+func (c *Client) BuildTunnelSpecWithForwards(session, localURL string, remotePort int, extraForwards ...PortForward) TunnelSpec {
 	session = c.ResolveSession(session)
 	if strings.TrimSpace(localURL) == "" {
 		localURL = fmt.Sprintf("http://127.0.0.1:%d", remotePort)
 	}
 	if remotePort <= 0 {
 		remotePort = 8188
+	}
+
+	extraArgs := make([]string, 0, len(extraForwards)*2)
+	for _, fwd := range extraForwards {
+		localAddr := strings.TrimSpace(fwd.LocalAddr)
+		if localAddr == "" || fwd.RemotePort <= 0 {
+			continue
+		}
+		extraArgs = append(extraArgs, "-L", fmt.Sprintf("%s:127.0.0.1:%d", localAddr, fwd.RemotePort))
 	}
 
 	isolated := strings.TrimSpace(c.cfg.AuthMode) != "" || strings.TrimSpace(c.cfg.ColabConfigPath) != "" || strings.TrimSpace(c.cfg.CredentialsPath) != ""
@@ -252,15 +274,17 @@ func (c *Client) BuildTunnelSpec(session, localURL string, remotePort int) Tunne
 		strings.HasSuffix(localURL, ":8188") &&
 		remotePort == 8188
 	if useAlias {
+		args := []string{
+			"-N",
+			"-o", "BatchMode=yes",
+			"-o", "ExitOnForwardFailure=yes",
+			"-o", fmt.Sprintf("ConnectTimeout=%d", int(protocol.SSHConnectTimeout.Seconds())),
+		}
+		args = append(args, extraArgs...)
+		args = append(args, c.cfg.SSHHost)
 		return TunnelSpec{
-			Bin: c.cfg.SSHBin,
-			Args: []string{
-				"-N",
-				"-o", "BatchMode=yes",
-				"-o", "ExitOnForwardFailure=yes",
-				"-o", fmt.Sprintf("ConnectTimeout=%d", int(protocol.SSHConnectTimeout.Seconds())),
-				c.cfg.SSHHost,
-			},
+			Bin:      c.cfg.SSHBin,
+			Args:     args,
 			Env:      c.cmdEnv(),
 			LocalURL: localURL,
 		}
@@ -293,6 +317,7 @@ func (c *Client) BuildTunnelSpec(session, localURL string, remotePort int) Tunne
 		"-o", "ProxyCommand=" + strings.Join(proxyParts, " "),
 		"-L", fmt.Sprintf("%s:127.0.0.1:%d", localBind, remotePort),
 	}
+	args = append(args, extraArgs...)
 	if strings.TrimSpace(c.cfg.SSHIdentityKey) != "" {
 		args = append(args, "-i", c.cfg.SSHIdentityKey, "-o", "IdentitiesOnly=yes")
 	}
@@ -322,6 +347,7 @@ func StartTunnelSupervisor(ctx context.Context, spec TunnelSpec, onState func(al
 
 func runTunnelAttempt(ctx context.Context, spec TunnelSpec, onState func(alive bool), onLog func(line string)) {
 	cmd := exec.CommandContext(ctx, spec.Bin, spec.Args...)
+	configureCmdTreeCancel(cmd)
 	if len(spec.Env) > 0 {
 		cmd.Env = spec.Env
 	}
@@ -400,6 +426,7 @@ func quoteProxyArg(s string) string {
 
 func runBuffered(ctx context.Context, env []string, bin string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	configureCmdTreeCancel(cmd)
 	if len(env) > 0 {
 		cmd.Env = env
 	}
@@ -412,6 +439,7 @@ func runBuffered(ctx context.Context, env []string, bin string, args ...string) 
 
 func runStreaming(ctx context.Context, prefix string, sink LogSink, env []string, bin string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	configureCmdTreeCancel(cmd)
 	if len(env) > 0 {
 		cmd.Env = env
 	}

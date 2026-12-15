@@ -360,6 +360,73 @@ def start_watchdog(watchdog_code: str) -> None:
     log(f"Remote watchdog started (pid={proc.pid}, TBE_RUNTIME_ADDR={'SET' if env.get('TBE_RUNTIME_ADDR') else 'UNSET'})")
 
 
+def model_agent_healthy(port: int, token: str) -> bool:
+    if not token:
+        return False
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/health",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def start_model_agent(agent_code: str, agent_token: str, agent_port: int) -> None:
+    if not agent_code or not agent_token:
+        log("WARNING: model_agent code or token missing; skipping remote model agent.")
+        return
+
+    port = int(agent_port or 18199)
+    if model_agent_healthy(port, agent_token):
+        log(f"Remote model agent already healthy on 127.0.0.1:{port}")
+        return
+
+    pid_file = "/tmp/model_agent.pid"
+    if os.path.exists(pid_file):
+        try:
+            with open(pid_file, encoding="utf-8") as pid_fp:
+                old_pid = int(pid_fp.read().strip())
+            os.kill(old_pid, 15)
+            time.sleep(0.5)
+        except Exception:
+            pass
+
+    with open("/tmp/model_agent.py", "w", encoding="utf-8") as fp:
+        fp.write(agent_code)
+    cfg_path = "/tmp/model_agent_cfg.json"
+    with open(cfg_path, "w", encoding="utf-8") as cfg_fp:
+        json.dump({"token": agent_token, "port": port, "concurrency": 3}, cfg_fp)
+    os.chmod(cfg_path, 0o600)
+
+    env = os.environ.copy()
+    env.pop("HF_TOKEN", None)
+    with open("/tmp/model_agent.log", "ab") as log_fp:
+        proc = subprocess.Popen(
+            [sys.executable, "/tmp/model_agent.py"],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    with open(pid_file, "w", encoding="utf-8") as pid_fp:
+        pid_fp.write(str(proc.pid))
+
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if model_agent_healthy(port, agent_token):
+            log(f"Remote model agent ready on 127.0.0.1:{port} (pid={proc.pid})")
+            return
+        if proc.poll() is not None:
+            raise RuntimeError(f"Remote model agent exited prematurely with rc={proc.returncode}")
+        time.sleep(0.3)
+
+    raise RuntimeError(f"Remote model agent failed to become healthy on 127.0.0.1:{port} within 15s")
+
+
 def main() -> None:
     t_total = time.time()
     cfg = {}
@@ -369,8 +436,11 @@ def main() -> None:
             cfg = json.load(f)
 
     watchdog_code = str(cfg.pop("watchdog_code", ""))
+    model_agent_code = str(cfg.pop("model_agent_code", ""))
+    model_agent_token = str(cfg.pop("model_agent_token", "")).strip()
+    model_agent_port = int(cfg.pop("model_agent_port", 18199) or 18199)
     ui_workflows = cfg.pop("ui_workflows", None) or {}
-    if (watchdog_code or ui_workflows) and os.path.exists(BOOT_CFG_PATH):
+    if (watchdog_code or model_agent_code or model_agent_token or ui_workflows) and os.path.exists(BOOT_CFG_PATH):
         with open(BOOT_CFG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f)
         os.chmod(BOOT_CFG_PATH, 0o600)
@@ -411,6 +481,7 @@ def main() -> None:
         sync_private_loras(gdrive, drive_root)
 
     start_watchdog(watchdog_code)
+    start_model_agent(model_agent_code, model_agent_token, model_agent_port)
     start_comfyui()
     log(f"Total remote bootstrap elapsed: {time.time() - t_total:.1f}s")
     print("COMFY_READY", flush=True)
