@@ -84,7 +84,7 @@ func (c *Client) Healthy(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode == http.StatusOK
 }
@@ -98,7 +98,7 @@ func (c *Client) QueueBusy(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return false, fmt.Errorf("comfy /queue returned status %d", resp.StatusCode)
 	}
@@ -121,7 +121,7 @@ func (c *Client) ListCheckpoints(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("object_info returned status %d", resp.StatusCode)
 	}
@@ -162,7 +162,7 @@ func (c *Client) SubmitPrompt(ctx context.Context, workflow map[string]any) (str
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", err
@@ -202,7 +202,7 @@ func (c *Client) ListHistoryOutputs(ctx context.Context) ([]HistoryOutputEntry, 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("comfy /history returned status %d", resp.StatusCode)
 	}
@@ -272,7 +272,7 @@ func (c *Client) checkHistory(ctx context.Context, promptID string) ([]HistoryOu
 		}
 		return nil, false, nil
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, nil
 	}
@@ -334,7 +334,7 @@ func (c *Client) DownloadOutput(ctx context.Context, key string, item HistoryOut
 	if err != nil {
 		return SyncedArtifact{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return SyncedArtifact{}, fmt.Errorf("comfy /view status %d for %s", resp.StatusCode, item.Filename)
 	}

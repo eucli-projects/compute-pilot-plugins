@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"compute-pilot-plugins/internal/plugin"
 	"compute-pilot-plugins/modules/colab"
@@ -671,5 +672,130 @@ func TestCollectBuildWorkflowsValidationAndMerging(t *testing.T) {
 	// Reject missing file path
 	if _, err := collectBuildWorkflows(nil, []string{filepath.Join(tmp, "missing.json")}); err == nil {
 		t.Fatalf("expected error for missing workflow file")
+	}
+}
+
+func TestStartAndStopEndpointsDecoupledFromHTTPRequestCancellation(t *testing.T) {
+	tmp := t.TempDir()
+	raw, err := Factory("comfyui-colab", map[string]any{
+		"default_hardware": "L4",
+		"default_profile":  "image",
+		"colab_bin":        "nonexistent-colab-for-unit-test",
+	})
+	if err != nil {
+		t.Fatalf("Factory failed: %v", err)
+	}
+	p := raw.(*Plugin)
+	if err := p.Init(context.Background(), plugin.HostContext{
+		PluginID:      "comfyui-colab",
+		DataDir:       filepath.Join(tmp, "plugin"),
+		GlobalDataDir: tmp,
+		OutputDir:     filepath.Join(tmp, "outputs"),
+	}); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	bootStarted := make(chan struct{})
+	releaseBoot := make(chan struct{})
+	var bootCtxCancelled atomic.Bool
+
+	p.bootOverride = func(ctx context.Context, inst *runningInstance, profName string, profCfg comfyui.ProfileOptions, params StartParams) (string, *float64, float64, error) {
+		close(bootStarted)
+		select {
+		case <-ctx.Done():
+			bootCtxCancelled.Store(true)
+			return inst.sessionName, nil, 0, ctx.Err()
+		case <-releaseBoot:
+			if ctx.Err() != nil {
+				bootCtxCancelled.Store(true)
+				return inst.sessionName, nil, 0, ctx.Err()
+			}
+			return inst.sessionName, nil, 2.73, nil
+		}
+	}
+
+	hp := p.HTTPHandler()
+
+	// 1. POST /instances/start must return 202 Accepted immediately with state="starting"
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/instances/start", bytes.NewBufferString(`{"hardware":"L4","profile":"image"}`)).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+	hp.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted from /instances/start, got %d %s", rec.Code, rec.Body.String())
+	}
+	var startSum struct {
+		ID    string `json:"id"`
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &startSum); err != nil || startSum.ID != "primary" || startSum.State != "starting" {
+		t.Fatalf("unexpected async start response: %+v err=%v", startSum, err)
+	}
+
+	select {
+	case <-bootStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("boot goroutine did not start promptly")
+	}
+
+	// 2. Simulate frontend page switch / iframe reload: abort HTTP request context immediately!
+	cancelReq()
+	time.Sleep(50 * time.Millisecond)
+
+	if bootCtxCancelled.Load() {
+		t.Fatalf("boot context MUST NOT be cancelled when frontend HTTP request aborts")
+	}
+	insts := p.Instances()
+	if len(insts) != 1 || insts[0].State != "starting" {
+		t.Fatalf("expected primary still starting after HTTP cancel, got %+v", insts)
+	}
+
+	// 3. Finish boot -> instance transitions cleanly to ready!
+	close(releaseBoot)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur := p.Instances()
+		if len(cur) == 1 && cur[0].State == "ready" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cur := p.Instances()
+	if len(cur) != 1 || cur[0].State != "ready" {
+		t.Fatalf("expected primary to become ready after HTTP cancel, got %+v", cur)
+	}
+
+	// 4. Explicit Stop while a new instance is still starting MUST cancel its boot cleanly even if Stop's HTTP ctx is cancelled
+	boot2Started := make(chan struct{})
+	boot2Done := make(chan error, 1)
+	p.bootOverride = func(ctx context.Context, inst *runningInstance, profName string, profCfg comfyui.ProfileOptions, params StartParams) (string, *float64, float64, error) {
+		close(boot2Started)
+		<-ctx.Done()
+		boot2Done <- ctx.Err()
+		return inst.sessionName, nil, 0, ctx.Err()
+	}
+
+	rec2 := httptest.NewRecorder()
+	hp.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/instances/start", bytes.NewBufferString(`{"instance_id":"inst-cancel","hardware":"L4","profile":"image"}`)))
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for inst-cancel, got %d %s", rec2.Code, rec2.Body.String())
+	}
+	<-boot2Started
+
+	stopCtx, cancelStop := context.WithCancel(context.Background())
+	cancelStop() // Already-cancelled HTTP ctx must NOT stop explicit release!
+	recStop := httptest.NewRecorder()
+	hp.ServeHTTP(recStop, httptest.NewRequest(http.MethodPost, "/instances/stop", bytes.NewBufferString(`{"instance_id":"inst-cancel","reason":"user_abort"}`)).WithContext(stopCtx))
+	if recStop.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /instances/stop, got %d %s", recStop.Code, recStop.Body.String())
+	}
+	select {
+	case err := <-boot2Done:
+		if err == nil {
+			t.Fatalf("expected boot2 context cancelled on explicit stop")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("explicit stop did not cancel in-flight starting instance")
 	}
 }

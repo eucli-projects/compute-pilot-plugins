@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import re
@@ -167,10 +168,8 @@ class GDriveClient:
         try:
             return self.upload_file(folder_id, name, tmp_path, mime_type=mime_type)
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 os.remove(tmp_path)
-            except OSError:
-                pass
 
     def upload_file(
         self,
@@ -333,9 +332,7 @@ def detect_node_import_failures(log_text: str) -> list[str]:
         line = raw_line.strip()
         if not line:
             continue
-        if "(IMPORT FAILED)" in line:
-            failures.append(line)
-        elif "Cannot import " in line and "for custom nodes:" in line:
+        if "(IMPORT FAILED)" in line or ("Cannot import " in line and "for custom nodes:" in line):
             failures.append(line)
     return failures
 
@@ -357,10 +354,8 @@ def _stop_process(proc: subprocess.Popen) -> None:
         else:
             proc.terminate()
     except Exception:
-        try:
+        with contextlib.suppress(Exception):
             proc.terminate()
-        except Exception:
-            pass
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
@@ -394,28 +389,27 @@ def smoke_test_comfyui(timeout_sec: int = 150) -> None:
         "--disable-auto-launch",
     ]
     log(f"Smoke-starting ComfyUI: {' '.join(cmd)}")
-    log_fp = open(SMOKE_LOG_PATH, "wb")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=COMFY_DIR,
-        stdin=subprocess.DEVNULL,
-        stdout=log_fp,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    try:
-        deadline = time.time() + timeout_sec
-        healthy = False
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                break
-            if _http_ok(f"http://127.0.0.1:{SMOKE_PORT}/system_stats") and _http_ok(f"http://127.0.0.1:{SMOKE_PORT}/object_info", timeout=10.0):
-                healthy = True
-                break
-            time.sleep(2)
-    finally:
-        _stop_process(proc)
-        log_fp.close()
+    with open(SMOKE_LOG_PATH, "wb") as log_fp:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=COMFY_DIR,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.time() + timeout_sec
+            healthy = False
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    break
+                if _http_ok(f"http://127.0.0.1:{SMOKE_PORT}/system_stats") and _http_ok(f"http://127.0.0.1:{SMOKE_PORT}/object_info", timeout=10.0):
+                    healthy = True
+                    break
+                time.sleep(2)
+        finally:
+            _stop_process(proc)
 
     smoke_log = ""
     if os.path.exists(SMOKE_LOG_PATH):
@@ -442,10 +436,8 @@ def smoke_test_comfyui(timeout_sec: int = 150) -> None:
                 if os.path.isdir(p):
                     shutil.rmtree(p, ignore_errors=True)
                 else:
-                    try:
+                    with contextlib.suppress(OSError):
                         os.remove(p)
-                    except OSError:
-                        pass
     log("Smoke-start gate PASSED: ComfyUI booted cleanly with zero custom-node import conflicts.")
 
 
@@ -528,10 +520,8 @@ def build_profile_bundle(
     if replace_workflows and os.path.isdir(wf_dest):
         for old_wf in os.listdir(wf_dest):
             if old_wf.endswith(".json"):
-                try:
+                with contextlib.suppress(OSError):
                     os.remove(os.path.join(wf_dest, old_wf))
-                except OSError:
-                    pass
 
     packed_wf_count = 0
     if isinstance(workflows, dict) and workflows:

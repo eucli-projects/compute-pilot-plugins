@@ -156,7 +156,7 @@ func (c *Client) Exec(ctx context.Context, session, script string, timeoutSec in
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(tmpScript)
+	defer func() { _ = os.Remove(tmpScript) }()
 
 	if timeoutSec <= 0 {
 		timeoutSec = 600
@@ -308,52 +308,57 @@ func (c *Client) BuildTunnelSpec(session, localURL string, remotePort int) Tunne
 // StartTunnelSupervisor launches an auto-reconnecting SSH port forward until ctx is cancelled.
 func StartTunnelSupervisor(ctx context.Context, spec TunnelSpec, onState func(alive bool), onLog func(line string)) {
 	go func() {
-		for {
+		for ctx.Err() == nil {
+			runTunnelAttempt(ctx, spec, onState, onLog)
 			if ctx.Err() != nil {
 				return
 			}
-			cmd := exec.CommandContext(ctx, spec.Bin, spec.Args...)
-			if len(spec.Env) > 0 {
-				cmd.Env = spec.Env
-			}
-			sw := &streamWriter{prefix: "[tunnel]", sink: func(_, line string) {
-				if onLog != nil {
-					onLog(line)
-				}
-			}}
-			cmd.Stderr = sw
-			if err := cmd.Start(); err != nil {
-				if onLog != nil {
-					onLog(fmt.Sprintf("start failed: %v", err))
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(protocol.TunnelRetryBackoff):
-					continue
-				}
-			}
-			if onState != nil {
-				onState(true)
-			}
-			err := cmd.Wait()
-			sw.Flush()
-			if onState != nil {
-				onState(false)
-			}
-			if ctx.Err() != nil {
+			if !waitTunnelBackoff(ctx, protocol.TunnelRetryBackoff) {
 				return
-			}
-			if onLog != nil {
-				onLog(fmt.Sprintf("exited (%v); retrying", err))
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(protocol.TunnelRetryBackoff):
 			}
 		}
 	}()
+}
+
+func runTunnelAttempt(ctx context.Context, spec TunnelSpec, onState func(alive bool), onLog func(line string)) {
+	cmd := exec.CommandContext(ctx, spec.Bin, spec.Args...)
+	if len(spec.Env) > 0 {
+		cmd.Env = spec.Env
+	}
+	sw := &streamWriter{prefix: "[tunnel]", sink: func(_, line string) {
+		if onLog != nil {
+			onLog(line)
+		}
+	}}
+	cmd.Stderr = sw
+	if err := cmd.Start(); err != nil {
+		if onLog != nil {
+			onLog(fmt.Sprintf("start failed: %v", err))
+		}
+		return
+	}
+	if onState != nil {
+		onState(true)
+	}
+	err := cmd.Wait()
+	sw.Flush()
+	if onState != nil {
+		onState(false)
+	}
+	if ctx.Err() == nil && onLog != nil {
+		onLog(fmt.Sprintf("exited (%v); retrying", err))
+	}
+}
+
+func waitTunnelBackoff(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (c *Client) baseArgs(sub ...string) []string {

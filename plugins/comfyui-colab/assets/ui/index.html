@@ -2724,12 +2724,11 @@
   async function startInstance() {
     const btn = document.getElementById("btnStart");
     btn.disabled = true;
-    showToast("正在分配 Colab 算力并启动 ComfyUI，可在「账本与日志」查看实时进度...");
     try {
       const selectedBundles = Array.from(document.querySelectorAll('#bundleCheckList input:checked')).map(i => i.value);
       const selected = Array.from(document.querySelectorAll('#modelCheckList input:checked')).map(i => i.value);
       const portRaw = parseInt(document.getElementById("inpPort").value, 10);
-      await apiFetch(apiBase + "/instances/start", {
+      const res = await apiFetch(apiBase + "/instances/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2744,10 +2743,14 @@
           selected_models: selected,
         }),
       });
-      showToast("ComfyUI 实例已启动就绪！");
       await loadOverview("instances");
+      if (res && res.state === "ready") {
+        showToast("ComfyUI 实例已在运行中，可直接打开！");
+      } else {
+        showToast("已提交服务端后台开机（切换页面、刷新或最小化窗口均不会中断，就绪后自动通知）。");
+      }
     } catch (e) {
-      showToast("启动失败：" + e.message, true);
+      showToast("提交启动失败：" + e.message, true);
     } finally {
       btn.disabled = false;
     }
@@ -3155,8 +3158,17 @@
           }
         } else if (msg.type === "event" && msg.event === "artifact.synced") {
           void loadOverview("outputs");
+        } else if (msg.type === "event" && msg.event === "instance.start_failed" && msg.payload) {
+          const p = msg.payload;
+          if (!p.plugin_id || p.plugin_id === pluginId) {
+            showToast("实例启动失败：" + (p.error || "请在账本与日志查看详情"), true);
+            void loadOverview("all");
+          }
         }
       } catch {}
+    };
+    ws.onclose = () => {
+      setTimeout(connectWS, 2000);
     };
   }
 

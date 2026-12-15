@@ -48,6 +48,8 @@ type runningInstance struct {
 	hourlyRate     float64
 	tunnelCancel   context.CancelFunc
 	tunnelAlive    bool
+	bootCancel     context.CancelFunc
+	stopRequested  bool
 	startWaitCh    chan struct{}
 	startErr       error
 	syncMu         sync.Mutex
@@ -69,10 +71,12 @@ type Plugin struct {
 	creds      *comfyui.CredentialsStore
 	prefs      *PrefsStore
 
-	mu        sync.Mutex
-	instances map[string]*runningInstance
-	nextSeq   int
-	supCancel context.CancelFunc
+	mu              sync.Mutex
+	instances       map[string]*runningInstance
+	nextSeq         int
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
+	bootOverride    func(ctx context.Context, inst *runningInstance, profName string, profCfg comfyui.ProfileOptions, params StartParams) (string, *float64, float64, error)
 }
 
 func Factory(id string, raw map[string]any) (plugin.ScenarioPlugin, error) {
@@ -138,17 +142,30 @@ func (p *Plugin) Init(_ context.Context, host plugin.HostContext) error {
 	if err := p.prefs.SetDir(host.DataDir); err != nil {
 		return err
 	}
-	supCtx, cancel := context.WithCancel(context.Background())
-	p.supCancel = cancel
-	go p.runSupervision(supCtx)
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	p.lifecycleCtx = lifeCtx
+	p.lifecycleCancel = lifeCancel
+	go p.runSupervision(lifeCtx)
 	return nil
 }
 
-func (p *Plugin) Shutdown(ctx context.Context) error {
-	if p.supCancel != nil {
-		p.supCancel()
+func (p *Plugin) baseLifecycleContext() context.Context {
+	if p.lifecycleCtx != nil {
+		return p.lifecycleCtx
 	}
-	return p.Stop(ctx, "all", "server_shutdown")
+	return context.Background()
+}
+
+func (p *Plugin) detachedContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(p.baseLifecycleContext(), timeout)
+}
+
+func (p *Plugin) Shutdown(ctx context.Context) error {
+	err := p.Stop(ctx, "all", "server_shutdown")
+	if p.lifecycleCancel != nil {
+		p.lifecycleCancel()
+	}
+	return err
 }
 
 func (p *Plugin) UIAssets() (fs.FS, string) {
@@ -584,14 +601,44 @@ func (p *Plugin) refreshUsage(ctx context.Context) (colab.UsageInfo, error) {
 	return info, err
 }
 
+// StartAsync validates parameters, registers the instance in "starting" state,
+// and launches cloud provisioning/bootstrap on the plugin's independent lifecycle context
+// so frontend navigation, page reload, or HTTP disconnect NEVER aborts an in-progress boot.
+func (p *Plugin) StartAsync(req protocol.StartRequest) (protocol.InstanceSummary, error) {
+	sum, _, _, err := p.beginStart(req)
+	return sum, err
+}
+
 func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol.InstanceSummary, error) {
+	sum, inst, waitCh, err := p.beginStart(req)
+	if err != nil {
+		return protocol.InstanceSummary{}, err
+	}
+	if waitCh == nil || inst == nil {
+		return sum, nil
+	}
+	select {
+	case <-ctx.Done():
+		return protocol.InstanceSummary{}, ctx.Err()
+	case <-waitCh:
+		inst.mu.Lock()
+		sErr := inst.startErr
+		inst.mu.Unlock()
+		if sErr != nil {
+			return protocol.InstanceSummary{}, sErr
+		}
+		return p.toInstanceSummary(inst), nil
+	}
+}
+
+func (p *Plugin) beginStart(req protocol.StartRequest) (protocol.InstanceSummary, *runningInstance, <-chan struct{}, error) {
 	var params StartParams
 	if len(req.Params) > 0 {
 		_ = json.Unmarshal(req.Params, &params)
 	}
 	profName, profCfg, err := p.resolveProfile(params.Profile)
 	if err != nil {
-		return protocol.InstanceSummary{}, err
+		return protocol.InstanceSummary{}, nil, nil, err
 	}
 	hw := strings.TrimSpace(params.Hardware)
 	if hw == "" {
@@ -599,14 +646,14 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 	}
 	spec, ok := colab.LookupHardware(hw)
 	if !ok {
-		return protocol.InstanceSummary{}, fmt.Errorf("unsupported Colab accelerator %q", hw)
+		return protocol.InstanceSummary{}, nil, nil, fmt.Errorf("unsupported Colab accelerator %q", hw)
 	}
 	hw = spec.ID
 	highMem := params.HighMem && spec.SupportsHighMem
 
 	_, accMeta, _, err := p.resolveColabClient(params.AccountID)
 	if err != nil {
-		return protocol.InstanceSummary{}, err
+		return protocol.InstanceSummary{}, nil, nil, err
 	}
 
 	p.mu.Lock()
@@ -641,28 +688,20 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 			localURL := inst.localURL
 			inst.mu.Unlock()
 			p.mu.Unlock()
-			if comfyui.NewClient(localURL).Healthy(ctx) {
-				return p.toInstanceSummary(inst), nil
+			probeCtx, probeCancel := context.WithTimeout(p.baseLifecycleContext(), protocol.ProbeTimeout)
+			healthy := comfyui.NewClient(localURL).Healthy(probeCtx)
+			probeCancel()
+			if healthy {
+				return p.toInstanceSummary(inst), inst, nil, nil
 			}
-			_ = p.Stop(ctx, instID, "unhealthy_before_reuse")
-			return p.Start(ctx, req)
+			_ = p.Stop(context.Background(), instID, "unhealthy_before_reuse")
+			return p.beginStart(req)
 		}
 		if inst.state == protocol.StateStarting && inst.startWaitCh != nil {
 			ch := inst.startWaitCh
 			inst.mu.Unlock()
 			p.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return protocol.InstanceSummary{}, ctx.Err()
-			case <-ch:
-				inst.mu.Lock()
-				sErr := inst.startErr
-				inst.mu.Unlock()
-				if sErr != nil {
-					return protocol.InstanceSummary{}, sErr
-				}
-				return p.toInstanceSummary(inst), nil
-			}
+			return p.toInstanceSummary(inst), inst, ch, nil
 		}
 		inst.mu.Unlock()
 	}
@@ -676,7 +715,7 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 		allocated, aErr := p.host.AllocatePort(preferredPort)
 		if aErr != nil {
 			p.mu.Unlock()
-			return protocol.InstanceSummary{}, aErr
+			return protocol.InstanceSummary{}, nil, nil, aErr
 		}
 		port = allocated
 	}
@@ -690,6 +729,7 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 	_, _, resolvedNames := p.models.ResolveBundlesAndModels(profCfg, params.SelectedBundles, params.SelectedModels)
 
 	waitCh := make(chan struct{})
+	bootCtx, bootCancel := context.WithCancel(p.baseLifecycleContext())
 	inst = &runningInstance{
 		id:             instID,
 		sessionName:    sessionName,
@@ -704,6 +744,7 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 		selectedModels: append([]string(nil), resolvedNames...),
 		localURL:       localURL,
 		localPort:      port,
+		bootCancel:     bootCancel,
 		startWaitCh:    waitCh,
 		syncedKeys:     make(map[string]struct{}),
 	}
@@ -712,9 +753,34 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 
 	p.notifyChanged()
 
-	actualSess, startBal, rate, bootErr := p.bootInstance(ctx, inst, profName, profCfg, params)
+	go p.finishBootAsync(bootCtx, bootCancel, inst, accMeta, profName, profCfg, params, resolvedNames)
+	return p.toInstanceSummary(inst), inst, waitCh, nil
+}
+
+func (p *Plugin) finishBootAsync(
+	bootCtx context.Context,
+	bootCancel context.CancelFunc,
+	inst *runningInstance,
+	accMeta colab.AccountMeta,
+	profName string,
+	profCfg comfyui.ProfileOptions,
+	params StartParams,
+	resolvedNames []string,
+) {
+	defer bootCancel()
+
+	bootFn := p.bootInstance
+	if p.bootOverride != nil {
+		bootFn = p.bootOverride
+	}
+	actualSess, startBal, rate, bootErr := bootFn(bootCtx, inst, profName, profCfg, params)
 
 	inst.mu.Lock()
+	wasStopped := inst.stopRequested
+	inst.bootCancel = nil
+	if wasStopped && bootErr == nil {
+		bootErr = fmt.Errorf("instance stopped during startup")
+	}
 	inst.startErr = bootErr
 	if bootErr != nil {
 		inst.state = protocol.StateStopped
@@ -729,17 +795,38 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 		inst.hourlyRate = rate
 		inst.lastError = ""
 	}
-	close(waitCh)
+	waitCh := inst.startWaitCh
 	inst.startWaitCh = nil
+	localURL := inst.localURL
+	instID := inst.id
+	hw := inst.hardware
+	highMem := inst.highMem
+	startedAt := inst.startedAt
 	inst.mu.Unlock()
+
+	if waitCh != nil {
+		close(waitCh)
+	}
 
 	if bootErr != nil {
 		p.mu.Lock()
-		delete(p.instances, instID)
+		if cur, ok := p.instances[instID]; ok && cur == inst {
+			delete(p.instances, instID)
+		}
 		p.mu.Unlock()
-		p.ledger.RecordFailedWithAccount(instID, actualSess, accMeta.ID, accMeta.Label, accMeta.Email, profName, hw, bootErr.Error())
+		if !wasStopped {
+			p.emitLog(instID, "[error]", fmt.Sprintf("instance startup failed: %v", bootErr))
+			p.ledger.RecordFailedWithAccount(instID, actualSess, accMeta.ID, accMeta.Label, accMeta.Email, profName, hw, bootErr.Error())
+			if p.host.Events != nil {
+				p.host.Events.EmitEvent("instance.start_failed", map[string]any{
+					"plugin_id":   p.id,
+					"instance_id": instID,
+					"error":       bootErr.Error(),
+				})
+			}
+		}
 		p.notifyChanged()
-		return protocol.InstanceSummary{}, bootErr
+		return
 	}
 
 	p.ledger.RecordStarted(colab.LedgerRecord{
@@ -753,12 +840,11 @@ func (p *Plugin) Start(ctx context.Context, req protocol.StartRequest) (protocol
 		HighMem:        highMem,
 		LocalURL:       localURL,
 		SelectedModels: append([]string(nil), resolvedNames...),
-		StartedAt:      inst.startedAt.UTC().Format(time.RFC3339),
+		StartedAt:      startedAt.UTC().Format(time.RFC3339),
 		StartBalance:   startBal,
 		HourlyRate:     ptrIfPos(rate),
 	})
 	p.notifyChanged()
-	return p.toInstanceSummary(inst), nil
 }
 
 func (p *Plugin) bootInstance(
@@ -905,13 +991,17 @@ func (p *Plugin) Stop(ctx context.Context, instanceID, reason string) error {
 	return firstErr
 }
 
-func (p *Plugin) stopOneInstance(ctx context.Context, inst *runningInstance, reason string) error {
+func (p *Plugin) stopOneInstance(_ context.Context, inst *runningInstance, reason string) error {
 	inst.mu.Lock()
 	if inst.state == protocol.StateStopped {
 		inst.mu.Unlock()
 		return nil
 	}
+	wasStarting := inst.state == protocol.StateStarting
+	inst.stopRequested = true
 	inst.state = protocol.StateStopping
+	bootCancel := inst.bootCancel
+	waitCh := inst.startWaitCh
 	accountID := inst.accountID
 	sessionName := inst.sessionName
 	startedAt := inst.startedAt
@@ -920,6 +1010,25 @@ func (p *Plugin) stopOneInstance(ctx context.Context, inst *runningInstance, rea
 	inst.mu.Unlock()
 
 	p.emitLog(inst.id, "[stop]", fmt.Sprintf("stopping instance (reason=%s)", reason))
+	p.notifyChanged()
+
+	if wasStarting && bootCancel != nil {
+		bootCancel()
+		if waitCh != nil {
+			select {
+			case <-waitCh:
+			case <-time.After(5 * time.Second):
+			}
+		}
+		p.stopTunnel(inst)
+		p.mu.Lock()
+		if cur, ok := p.instances[inst.id]; ok && cur == inst {
+			delete(p.instances, inst.id)
+		}
+		p.mu.Unlock()
+		p.notifyChanged()
+		return nil
+	}
 
 	if p.prefs.AutoSyncOutputs() {
 		sCtx, sCancel := context.WithTimeout(context.Background(), protocol.PreStopSyncTimeout)
@@ -937,7 +1046,8 @@ func (p *Plugin) stopOneInstance(ctx context.Context, inst *runningInstance, rea
 	if rErr != nil || instCli == nil {
 		instCli = p.colabCli
 	}
-	stopCtx, cancel := context.WithTimeout(ctx, protocol.ShortControlTimeout)
+	// Always detach cloud VM release from any incoming HTTP request context so closing/navigating away never leaves a billing orphan.
+	stopCtx, cancel := context.WithTimeout(context.Background(), protocol.ShortControlTimeout)
 	stopErr := instCli.Stop(stopCtx, sessionName)
 	cancel()
 
@@ -1061,27 +1171,9 @@ func (p *Plugin) runGenerateAction(ctx context.Context, action string, req proto
 	_, profCfg, _ := p.resolveProfile(profName)
 	client := comfyui.NewClient(localURL)
 
-	var wf map[string]any
-	if action == "run-workflow" {
-		wf, err = comfyui.LoadExplicitWorkflow(gp, p.host.WorkflowsDir)
-		if err != nil {
-			return protocol.ActionResponse{}, err
-		}
-	} else {
-		baseWF, lErr := comfyui.LoadBaseSDXLWorkflow(p.host.WorkflowsDir)
-		if lErr != nil {
-			return protocol.ActionResponse{}, lErr
-		}
-		fallbackCkpt := profCfg.DefaultCheckpoint
-		if strings.TrimSpace(gp.Checkpoint) == "" {
-			if ckpts, cErr := client.ListCheckpoints(ctx); cErr == nil && len(ckpts) > 0 {
-				fallbackCkpt = ckpts[0]
-			}
-		}
-		wf, err = comfyui.BuildSDXLWorkflow(baseWF, gp, fallbackCkpt)
-		if err != nil {
-			return protocol.ActionResponse{}, err
-		}
+	wf, err := p.buildGenerateWorkflow(ctx, action, gp, profCfg, client)
+	if err != nil {
+		return protocol.ActionResponse{}, err
 	}
 
 	promptID, err := client.SubmitPrompt(ctx, wf)
@@ -1134,8 +1226,8 @@ func (p *Plugin) runGenerateAction(ctx context.Context, action string, req proto
 	}, nil
 }
 
-func (p *Plugin) runBuildAssets(ctx context.Context, req BuildAssetsParams) (string, error) {
-	buildCtx, cancel := context.WithTimeout(ctx, protocol.BuildAssetsTimeout)
+func (p *Plugin) runBuildAssets(_ context.Context, req BuildAssetsParams) (string, error) {
+	buildCtx, cancel := p.detachedContext(protocol.BuildAssetsTimeout)
 	defer cancel()
 
 	profName, _, err := p.resolveProfile(req.Profile)
@@ -1377,560 +1469,637 @@ func (p *Plugin) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/guide", p.handleGuideIndex)
 	mux.HandleFunc("/guide/", p.handleGuideArticle)
-	mux.HandleFunc("/overview", func(w http.ResponseWriter, _ *http.Request) {
-		profs := make([]string, 0, len(p.opts.Profiles))
-		for k := range p.opts.Profiles {
-			profs = append(profs, k)
+	mux.HandleFunc("/overview", p.handleOverview)
+	p.registerAccountRoutes(mux)
+	p.registerDriveRoutes(mux)
+	p.registerCatalogRoutes(mux)
+	p.registerInstanceRoutes(mux)
+	return mux
+}
+
+func (p *Plugin) buildGenerateWorkflow(ctx context.Context, action string, gp comfyui.GenerateParams, profCfg comfyui.ProfileOptions, client *comfyui.Client) (map[string]any, error) {
+	if action == "run-workflow" {
+		return comfyui.LoadExplicitWorkflow(gp, p.host.WorkflowsDir)
+	}
+	baseWF, err := comfyui.LoadBaseSDXLWorkflow(p.host.WorkflowsDir)
+	if err != nil {
+		return nil, err
+	}
+	fallbackCkpt := profCfg.DefaultCheckpoint
+	if strings.TrimSpace(gp.Checkpoint) == "" {
+		if ckpts, cErr := client.ListCheckpoints(ctx); cErr == nil && len(ckpts) > 0 {
+			fallbackCkpt = ckpts[0]
 		}
-		sort.Strings(profs)
-		recs, sum := p.ledger.List()
-		defAccID := ""
-		if def, ok := p.accounts.Default(); ok {
-			defAccID = def.ID
-		}
+	}
+	return comfyui.BuildSDXLWorkflow(baseWF, gp, fallbackCkpt)
+}
+
+func (p *Plugin) handleOverview(w http.ResponseWriter, _ *http.Request) {
+	profs := make([]string, 0, len(p.opts.Profiles))
+	for k := range p.opts.Profiles {
+		profs = append(profs, k)
+	}
+	sort.Strings(profs)
+	recs, sum := p.ledger.List()
+	defAccID := ""
+	if def, ok := p.accounts.Default(); ok {
+		defAccID = def.ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plugin_id":          p.id,
+		"default_hardware":   p.opts.DefaultHardware,
+		"default_profile":    p.opts.DefaultProfile,
+		"profiles":           profs,
+		"hardware_catalog":   colab.HardwareCatalog(),
+		"drive_root":         p.effectiveDriveRoot(),
+		"drive_config":       p.driveConfigStatus(),
+		"accounts":           p.accountViews(),
+		"default_account_id": defAccID,
+		"usage":              p.overviewUsage(),
+		"instances":          p.richInstances(),
+		"records":            recs,
+		"ledger_summary":     sum,
+		"models":             p.models.List(),
+		"model_bundles":      p.models.ListBundles(),
+		"credentials":        p.creds.Status(),
+		"prefs":              p.prefs.Get(),
+		"drive_cache":        p.driveCache.Load(),
+		"outputs":            comfyui.ListRecentOutputs(p.host.OutputDir, 40),
+	})
+}
+
+func (p *Plugin) registerAccountRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/accounts", p.handleAccounts)
+	mux.HandleFunc("/accounts/oauth/start", p.handleAccountOAuthStart)
+	mux.HandleFunc("/accounts/oauth/complete", p.handleAccountOAuthComplete)
+	mux.HandleFunc("/accounts/import-system", p.handleAccountImportSystem)
+	mux.HandleFunc("/accounts/update", p.handleAccountUpdate)
+	mux.HandleFunc("/accounts/refresh", p.handleAccountRefresh)
+}
+
+func (p *Plugin) handleAccounts(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{
-			"plugin_id":          p.id,
-			"default_hardware":   p.opts.DefaultHardware,
-			"default_profile":    p.opts.DefaultProfile,
-			"profiles":           profs,
-			"hardware_catalog":   colab.HardwareCatalog(),
-			"drive_root":         p.effectiveDriveRoot(),
-			"drive_config":       p.driveConfigStatus(),
 			"accounts":           p.accountViews(),
-			"default_account_id": defAccID,
+			"default_account_id": p.defaultAccountID(),
 			"usage":              p.overviewUsage(),
-			"instances":          p.richInstances(),
-			"records":            recs,
-			"ledger_summary":     sum,
-			"models":             p.models.List(),
-			"model_bundles":      p.models.ListBundles(),
-			"credentials":        p.creds.Status(),
-			"prefs":              p.prefs.Get(),
-			"drive_cache":        p.driveCache.Load(),
-			"outputs":            comfyui.ListRecentOutputs(p.host.OutputDir, 40),
 		})
-	})
-	mux.HandleFunc("/accounts", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			defID := ""
-			if def, ok := p.accounts.Default(); ok {
-				defID = def.ID
-			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"accounts":           p.accountViews(),
-				"default_account_id": defID,
-				"usage":              p.overviewUsage(),
-			})
-		case http.MethodDelete:
-			id := strings.TrimSpace(r.URL.Query().Get("id"))
-			if id == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": "缺少账号 id 参数"})
-				return
-			}
-			if active := p.activeInstancesForAccount(id); active > 0 {
-				writeJSON(w, http.StatusConflict, map[string]string{"message": fmt.Sprintf("该账号当前仍有 %d 个运行中的 Colab 实例，请先退卡停机后再移除", active)})
-				return
-			}
-			if err := p.accounts.Delete(id); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			defID := ""
-			if def, ok := p.accounts.Default(); ok {
-				defID = def.ID
-			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"deleted":            id,
-				"accounts":           p.accountViews(),
-				"default_account_id": defID,
-				"usage":              p.overviewUsage(),
-			})
-		default:
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or DELETE"})
-		}
-	})
-	mux.HandleFunc("/accounts/oauth/start", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+	case http.MethodDelete:
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "缺少账号 id 参数"})
 			return
 		}
-		res, err := p.oauth.StartFlow(r.Context(), p.opts.ColabBin)
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+		if active := p.activeInstancesForAccount(id); active > 0 {
+			writeJSON(w, http.StatusConflict, map[string]string{"message": fmt.Sprintf("该账号当前仍有 %d 个运行中的 Colab 实例，请先退卡停机后再移除", active)})
 			return
 		}
-		writeJSON(w, http.StatusOK, res)
-	})
-	mux.HandleFunc("/accounts/oauth/complete", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
-			return
-		}
-		var body struct {
-			FlowID string `json:"flow_id"`
-			Code   string `json:"code"`
-			Label  string `json:"label"`
-			Tier   string `json:"tier"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := p.accounts.Delete(id); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 			return
-		}
-		creds, email, err := p.oauth.ExchangeCode(r.Context(), body.FlowID, body.Code)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-			return
-		}
-		meta, updated, err := p.accounts.UpsertAuthorizedUser(creds, colab.AccountMeta{
-			Label:  body.Label,
-			Email:  email,
-			Tier:   body.Tier,
-			Source: "oauth_web",
-		})
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
-			return
-		}
-		// Probe balance immediately via isolated ADC subprocess (best-effort)
-		pCtx, pCancel := context.WithTimeout(r.Context(), 12*time.Second)
-		_, _ = p.refreshAccountUsage(pCtx, meta.ID)
-		pCancel()
-		if latest, ok := p.accounts.Get(meta.ID); ok {
-			meta = latest
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"account":  meta,
-			"updated":  updated,
-			"accounts": p.accountViews(),
-			"usage":    p.overviewUsage(),
-		})
-	})
-	mux.HandleFunc("/accounts/import-system", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
-			return
-		}
-		var body struct {
-			Label string `json:"label"`
-			Tier  string `json:"tier"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-
-		creds, err := colab.ReadSystemKeyringCredentials(r.Context(), p.opts.ColabBin)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-			return
-		}
-		// Resolve verified email read-only before upserting so duplicate imports merge cleanly.
-		email := ""
-		if tmpDir, tErr := os.MkdirTemp("", "cp-import-probe-*"); tErr == nil {
-			defer os.RemoveAll(tmpDir)
-			tmpCred := filepath.Join(tmpDir, "credentials.json")
-			tmpSess := filepath.Join(tmpDir, "sessions.json")
-			if raw, mErr := json.Marshal(creds); mErr == nil && os.WriteFile(tmpCred, raw, 0o600) == nil {
-				wCtx, wCancel := context.WithTimeout(r.Context(), 12*time.Second)
-				if who, wErr := p.colabCli.WithIsolatedADC(tmpCred, tmpSess).WhoAmI(wCtx); wErr == nil && who.Email != "" {
-					email = who.Email
-				}
-				wCancel()
-			}
-		}
-
-		meta, updated, err := p.accounts.UpsertAuthorizedUser(creds, colab.AccountMeta{
-			Label:  body.Label,
-			Email:  email,
-			Tier:   body.Tier,
-			Source: "system_import",
-		})
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
-			return
-		}
-		uCtx, uCancel := context.WithTimeout(r.Context(), 12*time.Second)
-		_, _ = p.refreshAccountUsage(uCtx, meta.ID)
-		uCancel()
-		if latest, ok := p.accounts.Get(meta.ID); ok {
-			meta = latest
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"account":  meta,
-			"updated":  updated,
-			"accounts": p.accountViews(),
-			"usage":    p.overviewUsage(),
-		})
-	})
-	mux.HandleFunc("/accounts/update", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
-			return
-		}
-		var body struct {
-			ID         string `json:"id"`
-			Label      string `json:"label"`
-			Tier       string `json:"tier"`
-			SetDefault bool   `json:"set_default"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-			return
-		}
-		meta, err := p.accounts.UpdateMeta(body.ID, body.Label, body.Tier, body.SetDefault)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-			return
-		}
-		defID := ""
-		if def, ok := p.accounts.Default(); ok {
-			defID = def.ID
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"account":            meta,
+			"deleted":            id,
 			"accounts":           p.accountViews(),
-			"default_account_id": defID,
+			"default_account_id": p.defaultAccountID(),
+			"usage":              p.overviewUsage(),
 		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or DELETE"})
+	}
+}
+
+func (p *Plugin) defaultAccountID() string {
+	if def, ok := p.accounts.Default(); ok {
+		return def.ID
+	}
+	return ""
+}
+
+func (p *Plugin) handleAccountOAuthStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	oCtx, oCancel := p.detachedContext(protocol.ShortControlTimeout)
+	defer oCancel()
+	res, err := p.oauth.StartFlow(oCtx, p.opts.ColabBin)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (p *Plugin) handleAccountOAuthComplete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	var body struct {
+		FlowID string `json:"flow_id"`
+		Code   string `json:"code"`
+		Label  string `json:"label"`
+		Tier   string `json:"tier"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+		return
+	}
+	exCtx, exCancel := p.detachedContext(30 * time.Second)
+	creds, email, err := p.oauth.ExchangeCode(exCtx, body.FlowID, body.Code)
+	exCancel()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+		return
+	}
+	p.upsertAndRespondAccount(w, creds, colab.AccountMeta{
+		Label:  body.Label,
+		Email:  email,
+		Tier:   body.Tier,
+		Source: "oauth_web",
 	})
-	mux.HandleFunc("/accounts/refresh", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
-			return
-		}
-		var body struct {
-			ID string `json:"id"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if id := strings.TrimSpace(body.ID); id != "" {
-			uCtx, cancel := context.WithTimeout(r.Context(), protocol.ShortControlTimeout)
-			defer cancel()
-			info, err := p.refreshAccountUsage(uCtx, id)
-			if err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"usage":    info,
-				"accounts": p.accountViews(),
-				"summary":  p.overviewUsage(),
-			})
-			return
-		}
-		uCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+}
+
+func (p *Plugin) handleAccountImportSystem(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	var body struct {
+		Label string `json:"label"`
+		Tier  string `json:"tier"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	impCtx, impCancel := p.detachedContext(protocol.ShortControlTimeout)
+	creds, err := colab.ReadSystemKeyringCredentials(impCtx, p.opts.ColabBin)
+	impCancel()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+		return
+	}
+	email := p.probeImportedAccountEmail(creds)
+	p.upsertAndRespondAccount(w, creds, colab.AccountMeta{
+		Label:  body.Label,
+		Email:  email,
+		Tier:   body.Tier,
+		Source: "system_import",
+	})
+}
+
+func (p *Plugin) probeImportedAccountEmail(creds colab.AuthorizedUserCredentials) string {
+	tmpDir, err := os.MkdirTemp("", "cp-import-probe-*")
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	tmpCred := filepath.Join(tmpDir, "credentials.json")
+	tmpSess := filepath.Join(tmpDir, "sessions.json")
+	raw, err := json.Marshal(creds)
+	if err != nil || os.WriteFile(tmpCred, raw, 0o600) != nil {
+		return ""
+	}
+	wCtx, wCancel := p.detachedContext(12 * time.Second)
+	defer wCancel()
+	if who, wErr := p.colabCli.WithIsolatedADC(tmpCred, tmpSess).WhoAmI(wCtx); wErr == nil && who.Email != "" {
+		return who.Email
+	}
+	return ""
+}
+
+func (p *Plugin) upsertAndRespondAccount(w http.ResponseWriter, creds colab.AuthorizedUserCredentials, meta colab.AccountMeta) {
+	saved, updated, err := p.accounts.UpsertAuthorizedUser(creds, meta)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+		return
+	}
+	uCtx, uCancel := p.detachedContext(12 * time.Second)
+	_, _ = p.refreshAccountUsage(uCtx, saved.ID)
+	uCancel()
+	if latest, ok := p.accounts.Get(saved.ID); ok {
+		saved = latest
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"account":  saved,
+		"updated":  updated,
+		"accounts": p.accountViews(),
+		"usage":    p.overviewUsage(),
+	})
+}
+
+func (p *Plugin) handleAccountUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	var body struct {
+		ID         string `json:"id"`
+		Label      string `json:"label"`
+		Tier       string `json:"tier"`
+		SetDefault bool   `json:"set_default"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+		return
+	}
+	meta, err := p.accounts.UpdateMeta(body.ID, body.Label, body.Tier, body.SetDefault)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"account":            meta,
+		"accounts":           p.accountViews(),
+		"default_account_id": p.defaultAccountID(),
+	})
+}
+
+func (p *Plugin) handleAccountRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	var body struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if id := strings.TrimSpace(body.ID); id != "" {
+		uCtx, cancel := p.detachedContext(protocol.ShortControlTimeout)
 		defer cancel()
-		agg, errs, err := p.refreshAllUsage(uCtx)
+		info, err := p.refreshAccountUsage(uCtx, id)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"usage":    agg,
+			"usage":    info,
 			"accounts": p.accountViews(),
-			"errors":   errs,
+			"summary":  p.overviewUsage(),
 		})
+		return
+	}
+	uCtx, cancel := p.detachedContext(25 * time.Second)
+	defer cancel()
+	agg, errs, err := p.refreshAllUsage(uCtx)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"usage":    agg,
+		"accounts": p.accountViews(),
+		"errors":   errs,
 	})
-	mux.HandleFunc("/credentials", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			writeJSON(w, http.StatusOK, p.creds.Status())
-		case http.MethodPost:
-			var body struct {
-				HFToken string `json:"hf_token"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			st, err := p.creds.SetHFToken(body.HFToken)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusOK, st)
-		case http.MethodDelete:
-			st, err := p.creds.ClearHFToken()
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusOK, st)
-		default:
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
-		}
-	})
-	mux.HandleFunc("/usage/refresh", func(w http.ResponseWriter, r *http.Request) {
+}
+
+func (p *Plugin) registerDriveRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/credentials", p.handleCredentials)
+	mux.HandleFunc("/usage/refresh", p.handleUsageRefresh)
+	mux.HandleFunc("/drive/config", p.handleDriveConfig)
+	mux.HandleFunc("/drive/import-rclone", p.handleDriveImportRclone)
+	mux.HandleFunc("/drive/ssh/ensure", p.handleDriveSSHEnsure)
+	mux.HandleFunc("/drive/scan", p.handleDriveScan)
+	mux.HandleFunc("/rescue", p.handleRescue)
+}
+
+func (p *Plugin) handleCredentials(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, p.creds.Status())
+	case http.MethodPost:
 		var body struct {
-			AccountID string `json:"account_id"`
+			HFToken string `json:"hf_token"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if id := strings.TrimSpace(body.AccountID); id != "" {
-			uCtx, cancel := context.WithTimeout(r.Context(), protocol.ShortControlTimeout)
-			defer cancel()
-			info, err := p.refreshAccountUsage(uCtx, id)
-			if err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusOK, info)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 			return
 		}
-		uCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		st, err := p.creds.SetHFToken(body.HFToken)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	case http.MethodDelete:
+		st, err := p.creds.ClearHFToken()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
+	}
+}
+
+func (p *Plugin) handleUsageRefresh(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AccountID string `json:"account_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if id := strings.TrimSpace(body.AccountID); id != "" {
+		uCtx, cancel := p.detachedContext(protocol.ShortControlTimeout)
 		defer cancel()
-		info, _, err := p.refreshAllUsage(uCtx)
+		info, err := p.refreshAccountUsage(uCtx, id)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, info)
-	})
-	mux.HandleFunc("/drive/config", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			writeJSON(w, http.StatusOK, p.driveConfigStatus())
-		case http.MethodPost:
-			var body colab.DriveConfigManualUpdate
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			if err := p.driveCfg.UpdateManual(body); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusOK, p.driveConfigStatus())
-		case http.MethodDelete:
-			if err := p.driveCfg.Clear(); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusOK, p.driveConfigStatus())
-		default:
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
-		}
-	})
-	mux.HandleFunc("/drive/import-rclone", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
-			return
-		}
-		var body struct {
-			RcloneConfig string `json:"rclone_config,omitempty"`
-			DriveRemote  string `json:"drive_remote,omitempty"`
-			RescueRemote string `json:"rescue_remote,omitempty"`
-			DriveRoot    string `json:"drive_root,omitempty"`
-			SkipScan     bool   `json:"skip_scan,omitempty"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		impRes, err := p.driveCfg.ImportFromRcloneConfig(
-			r.Context(),
-			p.opts.RcloneBin,
-			body.RcloneConfig,
-			body.DriveRemote,
-			body.RescueRemote,
-			body.DriveRoot,
-		)
-		if err != nil {
+		return
+	}
+	uCtx, cancel := p.detachedContext(25 * time.Second)
+	defer cancel()
+	info, _, err := p.refreshAllUsage(uCtx)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (p *Plugin) handleDriveConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, p.driveConfigStatus())
+	case http.MethodPost:
+		var body colab.DriveConfigManualUpdate
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 			return
 		}
-		var snap *colab.DriveScanSnapshot
-		scanErrStr := ""
-		if !body.SkipScan {
-			scanCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-			s, sErr := p.runDriveScan(scanCtx)
-			cancel()
-			if sErr != nil {
-				scanErrStr = sErr.Error()
-			} else {
-				snap = &s
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"drive_config": p.driveConfigStatus(),
-			"import":       impRes,
-			"snapshot":     snap,
-			"scan_error":   scanErrStr,
-		})
-	})
-	mux.HandleFunc("/drive/ssh/ensure", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		if err := p.driveCfg.UpdateManual(body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 			return
 		}
-		_, _, created, err := p.driveCfg.EnsurePortableSSHKey()
+		writeJSON(w, http.StatusOK, p.driveConfigStatus())
+	case http.MethodDelete:
+		if err := p.driveCfg.Clear(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, p.driveConfigStatus())
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
+	}
+}
+
+func (p *Plugin) handleDriveImportRclone(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	var body struct {
+		RcloneConfig string `json:"rclone_config,omitempty"`
+		DriveRemote  string `json:"drive_remote,omitempty"`
+		RescueRemote string `json:"rescue_remote,omitempty"`
+		DriveRoot    string `json:"drive_root,omitempty"`
+		SkipScan     bool   `json:"skip_scan,omitempty"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	impCtx, impCancel := p.detachedContext(30 * time.Second)
+	impRes, err := p.driveCfg.ImportFromRcloneConfig(
+		impCtx,
+		p.opts.RcloneBin,
+		body.RcloneConfig,
+		body.DriveRemote,
+		body.RescueRemote,
+		body.DriveRoot,
+	)
+	impCancel()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+		return
+	}
+	var snap *colab.DriveScanSnapshot
+	scanErrStr := ""
+	if !body.SkipScan {
+		scanCtx, cancel := p.detachedContext(20 * time.Second)
+		s, sErr := p.runDriveScan(scanCtx)
+		cancel()
+		if sErr != nil {
+			scanErrStr = sErr.Error()
+		} else {
+			snap = &s
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"drive_config": p.driveConfigStatus(),
+		"import":       impRes,
+		"snapshot":     snap,
+		"scan_error":   scanErrStr,
+	})
+}
+
+func (p *Plugin) handleDriveSSHEnsure(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	_, _, created, err := p.driveCfg.EnsurePortableSSHKey()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"created":      created,
+		"drive_config": p.driveConfigStatus(),
+	})
+}
+
+func (p *Plugin) handleDriveScan(w http.ResponseWriter, _ *http.Request) {
+	scanCtx, cancel := p.detachedContext(45 * time.Second)
+	defer cancel()
+	snap, err := p.runDriveScan(scanCtx)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (p *Plugin) handleRescue(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	resCtx, cancel := p.detachedContext(5 * time.Minute)
+	defer cancel()
+	res, err := p.runEncryptedRescue(resCtx)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (p *Plugin) registerCatalogRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/prefs", p.handlePrefs)
+	mux.HandleFunc("/model-bundles", p.handleModelBundles)
+	mux.HandleFunc("/models", p.handleModels)
+	mux.HandleFunc("/ledger", p.handleLedger)
+}
+
+func (p *Plugin) handlePrefs(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, p.prefs.Get())
+	case http.MethodPost:
+		var body struct {
+			AutoSyncOutputs *bool `json:"auto_sync_outputs"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		if body.AutoSyncOutputs == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "auto_sync_outputs is required"})
+			return
+		}
+		updated, err := p.prefs.SetAutoSyncOutputs(*body.AutoSyncOutputs)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"created":      created,
-			"drive_config": p.driveConfigStatus(),
-		})
-	})
-	mux.HandleFunc("/drive/scan", func(w http.ResponseWriter, r *http.Request) {
-		snap, err := p.runDriveScan(r.Context())
+		writeJSON(w, http.StatusOK, updated)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or POST"})
+	}
+}
+
+func (p *Plugin) handleModelBundles(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"bundles": p.models.ListBundles()})
+	case http.MethodPost:
+		var b comfyui.ModelBundle
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		list, err := p.models.UpsertBundle(b)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, snap)
-	})
-	mux.HandleFunc("/rescue", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		writeJSON(w, http.StatusOK, map[string]any{"bundles": list})
+	case http.MethodDelete:
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "missing bundle id"})
 			return
 		}
-		res, err := p.runEncryptedRescue(r.Context())
+		list := p.models.RemoveBundle(id)
+		writeJSON(w, http.StatusOK, map[string]any{"bundles": list})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
+	}
+}
+
+func (p *Plugin) handleModels(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"models": p.models.List()})
+	case http.MethodPost:
+		var m comfyui.CatalogModel
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		list, err := p.models.Add(m)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, res)
+		writeJSON(w, http.StatusOK, map[string]any{"models": list})
+	case http.MethodDelete:
+		list := p.models.Remove(r.URL.Query().Get("filename"))
+		writeJSON(w, http.StatusOK, map[string]any{"models": list})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
+	}
+}
+
+func (p *Plugin) handleLedger(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		recs, sum := p.ledger.List()
+		writeJSON(w, http.StatusOK, map[string]any{"records": recs, "summary": sum})
+	case http.MethodDelete:
+		p.ledger.Clear()
+		writeJSON(w, http.StatusOK, map[string]any{"cleared": true})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or DELETE"})
+	}
+}
+
+func (p *Plugin) registerInstanceRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/instances/start", p.handleInstancesStart)
+	mux.HandleFunc("/instances/stop", p.handleInstancesStop)
+}
+
+func (p *Plugin) handleInstancesStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	var body struct {
+		InstanceID      string   `json:"instance_id,omitempty"`
+		AccountID       string   `json:"account_id,omitempty"`
+		Profile         string   `json:"profile,omitempty"`
+		Version         string   `json:"version,omitempty"`
+		Hardware        string   `json:"hardware,omitempty"`
+		HighMem         bool     `json:"high_mem,omitempty"`
+		LocalPort       int      `json:"local_port,omitempty"`
+		SelectedBundles []string `json:"selected_bundles,omitempty"`
+		SelectedModels  []string `json:"selected_models,omitempty"`
+		SkipAssets      bool     `json:"skip_assets,omitempty"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	rawParams, _ := json.Marshal(StartParams{
+		AccountID:       body.AccountID,
+		Profile:         body.Profile,
+		Version:         body.Version,
+		Hardware:        body.Hardware,
+		HighMem:         body.HighMem,
+		LocalPort:       body.LocalPort,
+		SelectedBundles: body.SelectedBundles,
+		SelectedModels:  body.SelectedModels,
+		SkipAssets:      body.SkipAssets,
 	})
-	mux.HandleFunc("/prefs", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			writeJSON(w, http.StatusOK, p.prefs.Get())
-		case http.MethodPost:
-			var body struct {
-				AutoSyncOutputs *bool `json:"auto_sync_outputs"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			if body.AutoSyncOutputs == nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": "auto_sync_outputs is required"})
-				return
-			}
-			updated, err := p.prefs.SetAutoSyncOutputs(*body.AutoSyncOutputs)
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusOK, updated)
-		default:
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or POST"})
-		}
+	sum, err := p.StartAsync(protocol.StartRequest{
+		PluginID:   p.id,
+		InstanceID: body.InstanceID,
+		Params:     rawParams,
 	})
-	mux.HandleFunc("/model-bundles", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			writeJSON(w, http.StatusOK, map[string]any{"bundles": p.models.ListBundles()})
-		case http.MethodPost:
-			var b comfyui.ModelBundle
-			if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			list, err := p.models.UpsertBundle(b)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"bundles": list})
-		case http.MethodDelete:
-			id := strings.TrimSpace(r.URL.Query().Get("id"))
-			if id == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": "missing bundle id"})
-				return
-			}
-			list := p.models.RemoveBundle(id)
-			writeJSON(w, http.StatusOK, map[string]any{"bundles": list})
-		default:
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
-		}
-	})
-	mux.HandleFunc("/models", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			writeJSON(w, http.StatusOK, map[string]any{"models": p.models.List()})
-		case http.MethodPost:
-			var m comfyui.CatalogModel
-			if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			list, err := p.models.Add(m)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"models": list})
-		case http.MethodDelete:
-			list := p.models.Remove(r.URL.Query().Get("filename"))
-			writeJSON(w, http.StatusOK, map[string]any{"models": list})
-		default:
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET/POST/DELETE"})
-		}
-	})
-	mux.HandleFunc("/ledger", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			recs, sum := p.ledger.List()
-			writeJSON(w, http.StatusOK, map[string]any{"records": recs, "summary": sum})
-		case http.MethodDelete:
-			p.ledger.Clear()
-			writeJSON(w, http.StatusOK, map[string]any{"cleared": true})
-		default:
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or DELETE"})
-		}
-	})
-	mux.HandleFunc("/instances/start", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
-			return
-		}
-		var body struct {
-			InstanceID      string   `json:"instance_id,omitempty"`
-			AccountID       string   `json:"account_id,omitempty"`
-			Profile         string   `json:"profile,omitempty"`
-			Version         string   `json:"version,omitempty"`
-			Hardware        string   `json:"hardware,omitempty"`
-			HighMem         bool     `json:"high_mem,omitempty"`
-			LocalPort       int      `json:"local_port,omitempty"`
-			SelectedBundles []string `json:"selected_bundles,omitempty"`
-			SelectedModels  []string `json:"selected_models,omitempty"`
-			SkipAssets      bool     `json:"skip_assets,omitempty"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		rawParams, _ := json.Marshal(StartParams{
-			AccountID:       body.AccountID,
-			Profile:         body.Profile,
-			Version:         body.Version,
-			Hardware:        body.Hardware,
-			HighMem:         body.HighMem,
-			LocalPort:       body.LocalPort,
-			SelectedBundles: body.SelectedBundles,
-			SelectedModels:  body.SelectedModels,
-			SkipAssets:      body.SkipAssets,
-		})
-		sum, err := p.Start(r.Context(), protocol.StartRequest{
-			PluginID:   p.id,
-			InstanceID: body.InstanceID,
-			Params:     rawParams,
-		})
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, sum)
-	})
-	mux.HandleFunc("/instances/stop", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
-			return
-		}
-		var body struct {
-			InstanceID string `json:"instance_id,omitempty"`
-			Reason     string `json:"reason,omitempty"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if err := p.Stop(r.Context(), body.InstanceID, body.Reason); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"instances": p.richInstances()})
-	})
-	return mux
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+		return
+	}
+	status := http.StatusAccepted
+	if sum.State == protocol.StateReady {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, sum)
+}
+
+func (p *Plugin) handleInstancesStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use POST"})
+		return
+	}
+	var body struct {
+		InstanceID string `json:"instance_id,omitempty"`
+		Reason     string `json:"reason,omitempty"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := p.Stop(context.Background(), body.InstanceID, body.Reason); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"instances": p.richInstances()})
 }
 
 func ptrIfPos(v float64) *float64 {
@@ -1980,8 +2149,13 @@ func validateWorkflowFilename(raw string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("workflow filename cannot be empty")
 	}
-	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || name == "." {
+	if strings.ContainsAny(name, `/\:`) || strings.Contains(name, "..") || name == "." {
 		return "", fmt.Errorf("unsafe workflow filename %q (must be a plain .json basename)", raw)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("unsafe workflow filename %q (contains control characters)", raw)
+		}
 	}
 	if !strings.HasSuffix(strings.ToLower(name), ".json") {
 		return "", fmt.Errorf("workflow filename %q must end with .json", raw)

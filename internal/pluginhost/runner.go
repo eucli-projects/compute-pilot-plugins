@@ -216,6 +216,10 @@ func NewHTTPHandler(p plugin.ScenarioPlugin, hub *emitterHub, token string, onSh
 		}
 	}
 
+	// Detach plugin lifecycle endpoints (start/stop/invoke) from transient HTTP client disconnects;
+	// cancel only when the plugin process itself shuts down.
+	opCtx, cancelOps := context.WithCancel(context.Background())
+
 	mux.HandleFunc("/_plugin/instances", withAuth(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, p.Instances())
 	}))
@@ -223,7 +227,7 @@ func NewHTTPHandler(p plugin.ScenarioPlugin, hub *emitterHub, token string, onSh
 	mux.HandleFunc("/_plugin/start", withAuth(func(w http.ResponseWriter, r *http.Request) {
 		var req protocol.StartRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		sum, err := p.Start(r.Context(), req)
+		sum, err := p.Start(opCtx, req)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
 			return
@@ -237,7 +241,7 @@ func NewHTTPHandler(p plugin.ScenarioPlugin, hub *emitterHub, token string, onSh
 			Reason     string `json:"reason"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if err := p.Stop(r.Context(), body.InstanceID, body.Reason); err != nil {
+		if err := p.Stop(opCtx, body.InstanceID, body.Reason); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
 			return
 		}
@@ -248,7 +252,7 @@ func NewHTTPHandler(p plugin.ScenarioPlugin, hub *emitterHub, token string, onSh
 		action := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/_plugin/invoke/"))
 		var req protocol.ActionRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		resp, err := p.Invoke(r.Context(), action, req)
+		resp, err := p.Invoke(opCtx, action, req)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": err.Error()})
 			return
@@ -257,16 +261,33 @@ func NewHTTPHandler(p plugin.ScenarioPlugin, hub *emitterHub, token string, onSh
 	}))
 
 	mux.HandleFunc("/_plugin/shutdown", withAuth(func(w http.ResponseWriter, r *http.Request) {
+		cancelOps()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		if onShutdown != nil {
-			go func() {
-				time.Sleep(50 * time.Millisecond)
-				onShutdown()
-			}()
+			time.AfterFunc(50*time.Millisecond, onShutdown)
 		}
 	}))
 
-	mux.HandleFunc("/_plugin/events", withAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/_plugin/events", withAuth(newEventsHandler(hub)))
+
+	mux.HandleFunc("/_plugin/api/", withAuth(func(w http.ResponseWriter, r *http.Request) {
+		hp, ok := p.(plugin.HTTPRouteProvider)
+		if !ok || hp.HTTPHandler() == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"message": "no plugin HTTP handler"})
+			return
+		}
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/" + strings.TrimPrefix(r.URL.Path, "/_plugin/api/")
+		hp.HTTPHandler().ServeHTTP(w, r2)
+	}))
+
+	mux.HandleFunc("/_plugin/ui/", withAuth(newUIHandler(p)))
+
+	return mux
+}
+
+func newEventsHandler(hub *emitterHub) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "streaming unsupported"})
@@ -292,20 +313,11 @@ func NewHTTPHandler(p plugin.ScenarioPlugin, hub *emitterHub, token string, onSh
 				flusher.Flush()
 			}
 		}
-	}))
+	}
+}
 
-	mux.HandleFunc("/_plugin/api/", withAuth(func(w http.ResponseWriter, r *http.Request) {
-		hp, ok := p.(plugin.HTTPRouteProvider)
-		if !ok || hp.HTTPHandler() == nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"message": "no plugin HTTP handler"})
-			return
-		}
-		r2 := r.Clone(r.Context())
-		r2.URL.Path = "/" + strings.TrimPrefix(r.URL.Path, "/_plugin/api/")
-		hp.HTTPHandler().ServeHTTP(w, r2)
-	}))
-
-	mux.HandleFunc("/_plugin/ui/", withAuth(func(w http.ResponseWriter, r *http.Request) {
+func newUIHandler(p plugin.ScenarioPlugin) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		up, ok := p.(plugin.UIProvider)
 		if !ok {
 			http.NotFound(w, r)
@@ -332,24 +344,26 @@ func NewHTTPHandler(p plugin.ScenarioPlugin, hub *emitterHub, token string, onSh
 			http.NotFound(w, r)
 			return
 		}
-		switch strings.ToLower(filepath.Ext(rel)) {
-		case ".html":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		case ".js", ".mjs":
-			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		case ".css":
-			w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		case ".svg":
-			w.Header().Set("Content-Type", "image/svg+xml")
-		case ".json":
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		}
+		setUIAssetContentType(w, rel)
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
-	}))
+	}
+}
 
-	return mux
+func setUIAssetContentType(w http.ResponseWriter, rel string) {
+	switch strings.ToLower(filepath.Ext(rel)) {
+	case ".html":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	case ".js", ".mjs":
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	case ".css":
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	case ".svg":
+		w.Header().Set("Content-Type", "image/svg+xml")
+	case ".json":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	}
 }
 
 func allocateLoopbackPort(preferred int) (int, error) {

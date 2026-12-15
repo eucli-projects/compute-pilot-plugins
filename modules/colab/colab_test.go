@@ -44,7 +44,7 @@ func TestHardwareCatalogCompleteAndVerified(t *testing.T) {
 	l4, _ := LookupHardware("L4")
 	t4, _ := LookupHardware("T4")
 	cpu, _ := LookupHardware("CPU")
-	if !(h100.PerfScore >= g4.PerfScore && g4.PerfScore > a100.PerfScore && a100.PerfScore > l4.PerfScore && l4.PerfScore > t4.PerfScore && t4.PerfScore > cpu.PerfScore) {
+	if h100.PerfScore < g4.PerfScore || g4.PerfScore <= a100.PerfScore || a100.PerfScore <= l4.PerfScore || l4.PerfScore <= t4.PerfScore || t4.PerfScore <= cpu.PerfScore {
 		t.Fatalf("unexpected GPU/CPU performance score ranking: H100=%d G4=%d A100=%d L4=%d T4=%d CPU=%d",
 			h100.PerfScore, g4.PerfScore, a100.PerfScore, l4.PerfScore, t4.PerfScore, cpu.PerfScore)
 	}

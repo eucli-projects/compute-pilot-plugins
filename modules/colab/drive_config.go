@@ -217,73 +217,86 @@ func (s *DriveConfigStore) UpdateManual(in DriveConfigManualUpdate) error {
 		changed = true
 	}
 
-	cid := strings.TrimSpace(in.ClientID)
-	csec := strings.TrimSpace(in.ClientSecret)
-	rt := strings.TrimSpace(in.RefreshToken)
-	if cid != "" || csec != "" || rt != "" {
-		cur := rescue.DriveOAuth{}
-		if next.DriveOAuth != nil {
-			cur = *next.DriveOAuth
-		}
-		if cid != "" {
-			cur.ClientID = cid
-		}
-		if csec != "" {
-			cur.ClientSecret = csec
-		}
-		if rt != "" {
-			cur.RefreshToken = rt
-		}
-		if !isCompleteDriveOAuth(&cur) {
-			return errors.New("手动配置 Google Drive OAuth 时，client_id、client_secret、refresh_token 均不能为空")
-		}
-		next.DriveOAuth = &cur
-		next.DriveRemoteName = "manual"
-		next.Source = "manual"
-		changed = true
+	oauthChanged, err := applyManualOAuthUpdate(&next, in)
+	if err != nil {
+		return err
 	}
-
-	if in.ClearRescue {
-		next.RescueCrypt = nil
-		next.RescueRemoteName = ""
-		changed = true
-	} else {
-		rPath := strings.Trim(strings.TrimSpace(in.RescueRemotePath), "/")
-		rPass := strings.TrimSpace(in.RescuePassphrase)
-		rSalt := strings.TrimSpace(in.RescueSalt)
-		if rPath != "" || rPass != "" || rSalt != "" {
-			cur := rescue.CryptInfo{}
-			if next.RescueCrypt != nil {
-				cur = *next.RescueCrypt
-			}
-			if rPath != "" {
-				cur.RemotePath = rPath
-			}
-			if rPass != "" {
-				cur.KeyB64 = rescue.DeriveRescueKeyB64(rPass, rSalt)
-			}
-			if !isCompleteRescueCrypt(&cur) {
-				return errors.New("配置加密抢救目录时，需要同时具备网盘抢救路径与加密口令")
-			}
-			if cur.UnderlyingRemote == "" {
-				cur.UnderlyingRemote = "drive"
-			}
-			next.RescueCrypt = &cur
-			if next.RescueRemoteName == "" {
-				next.RescueRemoteName = "manual"
-			}
-			if next.Source == "" {
-				next.Source = "manual"
-			}
-			changed = true
-		}
+	rescueChanged, err := applyManualRescueUpdate(&next, in)
+	if err != nil {
+		return err
 	}
-
-	if !changed {
+	if !changed && !oauthChanged && !rescueChanged {
 		return errors.New("未提供任何需要更新的网盘配置字段")
 	}
 	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	return s.saveLocked(next)
+}
+
+func applyManualOAuthUpdate(next *driveConfigFile, in DriveConfigManualUpdate) (bool, error) {
+	cid := strings.TrimSpace(in.ClientID)
+	csec := strings.TrimSpace(in.ClientSecret)
+	rt := strings.TrimSpace(in.RefreshToken)
+	if cid == "" && csec == "" && rt == "" {
+		return false, nil
+	}
+	cur := rescue.DriveOAuth{}
+	if next.DriveOAuth != nil {
+		cur = *next.DriveOAuth
+	}
+	if cid != "" {
+		cur.ClientID = cid
+	}
+	if csec != "" {
+		cur.ClientSecret = csec
+	}
+	if rt != "" {
+		cur.RefreshToken = rt
+	}
+	if !isCompleteDriveOAuth(&cur) {
+		return false, errors.New("手动配置 Google Drive OAuth 时，client_id、client_secret、refresh_token 均不能为空")
+	}
+	next.DriveOAuth = &cur
+	next.DriveRemoteName = "manual"
+	next.Source = "manual"
+	return true, nil
+}
+
+func applyManualRescueUpdate(next *driveConfigFile, in DriveConfigManualUpdate) (bool, error) {
+	if in.ClearRescue {
+		next.RescueCrypt = nil
+		next.RescueRemoteName = ""
+		return true, nil
+	}
+	rPath := strings.Trim(strings.TrimSpace(in.RescueRemotePath), "/")
+	rPass := strings.TrimSpace(in.RescuePassphrase)
+	rSalt := strings.TrimSpace(in.RescueSalt)
+	if rPath == "" && rPass == "" && rSalt == "" {
+		return false, nil
+	}
+	cur := rescue.CryptInfo{}
+	if next.RescueCrypt != nil {
+		cur = *next.RescueCrypt
+	}
+	if rPath != "" {
+		cur.RemotePath = rPath
+	}
+	if rPass != "" {
+		cur.KeyB64 = rescue.DeriveRescueKeyB64(rPass, rSalt)
+	}
+	if !isCompleteRescueCrypt(&cur) {
+		return false, errors.New("配置加密抢救目录时，需要同时具备网盘抢救路径与加密口令")
+	}
+	if cur.UnderlyingRemote == "" {
+		cur.UnderlyingRemote = "drive"
+	}
+	next.RescueCrypt = &cur
+	if next.RescueRemoteName == "" {
+		next.RescueRemoteName = "manual"
+	}
+	if next.Source == "" {
+		next.Source = "manual"
+	}
+	return true, nil
 }
 
 func (s *DriveConfigStore) Clear() error {
@@ -360,10 +373,14 @@ func lockPrivateKeyPermissions(keyPath string) error {
 		return os.Chmod(keyPath, 0o600)
 	}
 	u, err := user.Current()
-	if err != nil || strings.TrimSpace(u.Uid) == "" {
+	if err != nil {
+		return fmt.Errorf("resolve current user for private key ACL: %w", err)
+	}
+	uid := strings.TrimSpace(u.Uid)
+	if uid == "" {
 		return nil
 	}
-	grantTarget := "*" + strings.TrimSpace(u.Uid) + ":(F)"
+	grantTarget := "*" + uid + ":(F)"
 	cmd := exec.Command("icacls", keyPath, "/inheritance:r", "/grant:r", grantTarget)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("icacls lock private key failed: %w (%s)", err, strings.TrimSpace(string(out)))

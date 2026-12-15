@@ -1,0 +1,433 @@
+package governance
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("unable to locate caller path")
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+}
+
+// isHTTPRequestParam checks whether an AST parameter type is `*http.Request` (or `*Request`).
+func isHTTPRequestParam(expr ast.Expr) bool {
+	star, ok := expr.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch t := star.X.(type) {
+	case *ast.SelectorExpr:
+		id, ok := t.X.(*ast.Ident)
+		return ok && id.Name == "http" && t.Sel.Name == "Request"
+	case *ast.Ident:
+		return t.Name == "Request"
+	default:
+		return false
+	}
+}
+
+// requestParamNames returns all parameter identifiers typed as `*http.Request` in a function signature.
+func requestParamNames(params *ast.FieldList) map[string]bool {
+	if params == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, f := range params.List {
+		if !isHTTPRequestParam(f.Type) {
+			continue
+		}
+		for _, name := range f.Names {
+			if name.Name != "" && name.Name != "_" {
+				out[name.Name] = true
+			}
+		}
+	}
+	return out
+}
+
+// isReqContextCall reports whether call is `<reqName>.Context()`.
+func isReqContextCall(call *ast.CallExpr, reqNames map[string]bool) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Context" || len(call.Args) != 0 {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && reqNames[id.Name]
+}
+
+// findRequestContextViolationsInFile parses Go source and reports EVERY `<req>.Context()` call
+// inside HTTP handlers unless allowLine returns true for that exact expression.
+func findRequestContextViolationsInFile(
+	filename string,
+	src any,
+	allowExpr func(fset *token.FileSet, parent ast.Node, call *ast.CallExpr, enclosingFunc string) bool,
+) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+
+	var violations []string
+	walkBody := func(body *ast.BlockStmt, reqNames map[string]bool, enclosing string) {
+		if body == nil || len(reqNames) == 0 {
+			return
+		}
+		var parentStack []ast.Node
+		ast.Inspect(body, func(n ast.Node) bool {
+			if n == nil {
+				if len(parentStack) > 0 {
+					parentStack = parentStack[:len(parentStack)-1]
+				}
+				return false
+			}
+			var parent ast.Node
+			if len(parentStack) > 0 {
+				parent = parentStack[len(parentStack)-1]
+			}
+			parentStack = append(parentStack, n)
+
+			if call, ok := n.(*ast.CallExpr); ok && isReqContextCall(call, reqNames) {
+				if allowExpr == nil || !allowExpr(fset, parent, call, enclosing) {
+					pos := fset.Position(call.Pos())
+					violations = append(violations, fmt.Sprintf(
+						"%s:%d: forbidden HTTP request context (<req>.Context()) inside %s — server/plugin operations MUST detach from client HTTP lifecycle",
+						pos.Filename, pos.Line, enclosing,
+					))
+				}
+			}
+			return true
+		})
+	}
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch fn := n.(type) {
+		case *ast.FuncDecl:
+			if reqNames := requestParamNames(fn.Type.Params); len(reqNames) > 0 {
+				walkBody(fn.Body, reqNames, "func "+fn.Name.Name)
+			}
+		case *ast.FuncLit:
+			if reqNames := requestParamNames(fn.Type.Params); len(reqNames) > 0 {
+				walkBody(fn.Body, reqNames, "http handler closure")
+			}
+		}
+		return true
+	})
+	return violations, nil
+}
+
+// findSyncStartInStartRouteHandlers checks that no HTTP route matching "*start*" calls synchronous `.Start(`.
+func findSyncStartInStartRouteHandlers(filename string, src any) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, 0)
+	if err != nil {
+		return nil, err
+	}
+	// Map function/method names declared in this file so HandleFunc("/instances/start", p.handleStart)
+	// is inspected just as strictly as inline closures.
+	declBodies := make(map[string]*ast.BlockStmt)
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+			declBodies[fn.Name.Name] = fn.Body
+		}
+	}
+
+	var violations []string
+	checkNodeForSyncStart := func(node ast.Node, route string) {
+		ast.Inspect(node, func(inner ast.Node) bool {
+			ic, ok := inner.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if isel, ok := ic.Fun.(*ast.SelectorExpr); ok && isel.Sel.Name == "Start" {
+				pos := fset.Position(ic.Pos())
+				violations = append(violations, fmt.Sprintf(
+					"%s:%d: route %q calls blocking synchronous .Start(...) directly — MUST call detached .StartAsync(...) so UI navigation never kills or hangs boot",
+					pos.Filename, pos.Line, route,
+				))
+			}
+			return true
+		})
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 2 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "HandleFunc" {
+			return true
+		}
+		lit, ok := call.Args[0].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		route := strings.ToLower(strings.Trim(lit.Value, `"`))
+		if !strings.Contains(route, "start") || strings.Contains(route, "oauth") {
+			return true
+		}
+		checkNodeForSyncStart(call.Args[1], route)
+		switch ref := call.Args[1].(type) {
+		case *ast.Ident:
+			if body := declBodies[ref.Name]; body != nil {
+				checkNodeForSyncStart(body, route)
+			}
+		case *ast.SelectorExpr:
+			if body := declBodies[ref.Sel.Name]; body != nil {
+				checkNodeForSyncStart(body, route)
+			}
+		}
+		return true
+	})
+	return violations, nil
+}
+
+// findCallerCtxCouplingInDetachedMethods verifies that critical cloud/lifecycle methods
+// never derive their cloud execution timeout/cancel context from an incoming caller ctx parameter.
+func findCallerCtxCouplingInDetachedMethods(filename string, src any, protectedMethods map[string]bool) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, 0)
+	if err != nil {
+		return nil, err
+	}
+	var violations []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil || !protectedMethods[fn.Name.Name] {
+			continue
+		}
+		// Find first context.Context parameter name if non-blank
+		ctxParam := ""
+		if fn.Type.Params != nil {
+			for _, field := range fn.Type.Params.List {
+				if sel, ok := field.Type.(*ast.SelectorExpr); ok {
+					if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "context" && sel.Sel.Name == "Context" {
+						if len(field.Names) > 0 && field.Names[0].Name != "_" {
+							ctxParam = field.Names[0].Name
+						}
+					}
+				}
+			}
+		}
+		if ctxParam == "" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) == 0 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			pkg, ok := sel.X.(*ast.Ident)
+			if !ok || pkg.Name != "context" {
+				return true
+			}
+			if sel.Sel.Name == "WithTimeout" || sel.Sel.Name == "WithCancel" || sel.Sel.Name == "WithDeadline" {
+				if argID, ok := call.Args[0].(*ast.Ident); ok && argID.Name == ctxParam {
+					pos := fset.Position(call.Pos())
+					violations = append(violations, fmt.Sprintf(
+						"%s:%d: method %s derives context.%s from caller ctx %q — MUST derive from plugin lifecycleCtx or context.Background()",
+						pos.Filename, pos.Line, fn.Name.Name, sel.Sel.Name, ctxParam,
+					))
+				}
+			}
+			return true
+		})
+	}
+	return violations, nil
+}
+
+func TestStaticContract_PluginHandlersNeverUseRequestContext(t *testing.T) {
+	root := repoRoot(t)
+	pluginsDir := filepath.Join(root, "plugins")
+	var allViolations []string
+
+	err := filepath.WalkDir(pluginsDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		v, pErr := findRequestContextViolationsInFile(path, nil, nil)
+		if pErr != nil {
+			return pErr
+		}
+		allViolations = append(allViolations, v...)
+
+		vStart, sErr := findSyncStartInStartRouteHandlers(path, nil)
+		if sErr != nil {
+			return sErr
+		}
+		allViolations = append(allViolations, vStart...)
+
+		vDetached, dErr := findCallerCtxCouplingInDetachedMethods(path, nil, map[string]bool{
+			"stopOneInstance": true,
+			"runBuildAssets":  true,
+		})
+		if dErr != nil {
+			return dErr
+		}
+		allViolations = append(allViolations, vDetached...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk plugins dir failed: %v", err)
+	}
+	if len(allViolations) > 0 {
+		t.Fatalf("STATIC LIFECYCLE CONTRACT VIOLATION(S) in plugins/:\n  - %s", strings.Join(allViolations, "\n  - "))
+	}
+}
+
+func TestStaticContract_PluginHostRunnerDetachesLifecycleRoutesFromRequestContext(t *testing.T) {
+	root := repoRoot(t)
+	runnerPath := filepath.Join(root, "internal", "pluginhost", "runner.go")
+
+	// Inside pluginhost/runner.go, r.Context() is ONLY allowed for:
+	// 1. SSE/NDJSON event stream disconnect (`r.Context().Done()`), and
+	// 2. HTTP reverse-proxy request cloning (`r.Clone(r.Context())`).
+	// It is STRICTLY FORBIDDEN on /_plugin/start, /_plugin/stop, /_plugin/invoke!
+	allowRunnerTransport := func(_ *token.FileSet, parent ast.Node, _ *ast.CallExpr, _ string) bool {
+		switch p := parent.(type) {
+		case *ast.SelectorExpr:
+			return p.Sel.Name == "Done"
+		case *ast.CallExpr:
+			if sel, ok := p.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Clone" {
+				return true
+			}
+		}
+		return false
+	}
+
+	violations, err := findRequestContextViolationsInFile(runnerPath, nil, allowRunnerTransport)
+	if err != nil {
+		t.Fatalf("parse runner.go failed: %v", err)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("STATIC LIFECYCLE CONTRACT VIOLATION(S) in internal/pluginhost/runner.go:\n  - %s", strings.Join(violations, "\n  - "))
+	}
+}
+
+func TestStaticContract_PluginUIFollowsAsyncStartAndCleanlinessRules(t *testing.T) {
+	root := repoRoot(t)
+	uiPath := filepath.Join(root, "plugins", "comfyui-colab", "assets", "ui", "index.html")
+	raw, err := os.ReadFile(uiPath)
+	if err != nil {
+		t.Fatalf("read plugin UI failed: %v", err)
+	}
+	content := string(raw)
+
+	mustContain := []struct {
+		needle string
+		reason string
+	}{
+		{"fmtInstanceState", "must map raw instance state strings to Chinese labels"},
+		{"启动准备中...", "must disable Open ComfyUI button while instance is still starting"},
+		{"instance.start_failed", "must subscribe to async backend startup failure events over WebSocket"},
+		{"instances.updated", "must refresh instance state live from WebSocket broadcasts"},
+		{"ws.onclose", "must auto-reconnect WebSocket if connection drops"},
+	}
+	for _, req := range mustContain {
+		if !strings.Contains(content, req.needle) {
+			t.Errorf("plugin UI contract missing %q (%s)", req.needle, req.reason)
+		}
+	}
+
+	mustForbid := []struct {
+		needle string
+		reason string
+	}{
+		{">${esc(it.state)}<", "raw English state pill must not be rendered directly"},
+		{"@gmail.com", "Stranger's-Eye violation: personal email in public UI"},
+		{"C:\\Users\\", "Stranger's-Eye violation: local Windows path in public UI"},
+		{"E:\\", "Stranger's-Eye violation: local Windows drive path in public UI"},
+	}
+	for _, bad := range mustForbid {
+		if strings.Contains(content, bad.needle) {
+			t.Errorf("plugin UI contract forbids %q (%s)", bad.needle, bad.reason)
+		}
+	}
+}
+
+// TestStaticRulesSelfTest_MustCatchEverySyntheticCouplingViolation proves the AST scanner
+// itself is 100% live and catches direct passing, renamed request params, variable aliasing,
+// synchronous Start inside /instances/start, and caller ctx coupling inside stop/build.
+func TestStaticRulesSelfTest_MustCatchEverySyntheticCouplingViolation(t *testing.T) {
+	badDirectStart := `package bad
+import "net/http"
+func h(p any) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/instances/start", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.Context()
+	})
+}`
+	if v, err := findRequestContextViolationsInFile("bad1.go", badDirectStart, nil); err != nil || len(v) != 1 {
+		t.Fatalf("AST scanner FAILED to catch direct r.Context() violation: v=%v err=%v", v, err)
+	}
+
+	badRenamedAndAliased := `package bad
+import "net/http"
+func handler(w http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
+	_ = ctx
+}`
+	if v, err := findRequestContextViolationsInFile("bad2.go", badRenamedAndAliased, nil); err != nil || len(v) != 1 {
+		t.Fatalf("AST scanner FAILED to catch renamed req.Context() alias violation: v=%v err=%v", v, err)
+	}
+
+	badSyncStart := `package bad
+import ("context"; "net/http")
+type S struct{}
+func (S) Start(ctx context.Context) {}
+func wire(p S) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/instances/start", func(w http.ResponseWriter, r *http.Request) {
+		p.Start(context.Background())
+	})
+}`
+	if v, err := findSyncStartInStartRouteHandlers("bad3.go", badSyncStart); err != nil || len(v) != 1 {
+		t.Fatalf("AST scanner FAILED to catch blocking sync .Start() inside /instances/start: v=%v err=%v", v, err)
+	}
+
+	badNamedMethodSyncStart := `package bad
+import ("context"; "net/http")
+type S struct{}
+func (S) Start(ctx context.Context) {}
+func (p S) handleStart(w http.ResponseWriter, r *http.Request) {
+	p.Start(context.Background())
+}
+func wire(p S) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/instances/start", p.handleStart)
+}`
+	if v, err := findSyncStartInStartRouteHandlers("bad3b.go", badNamedMethodSyncStart); err != nil || len(v) != 1 {
+		t.Fatalf("AST scanner FAILED to catch blocking sync .Start() inside named method handler for /instances/start: v=%v err=%v", v, err)
+	}
+
+	badDetachedMethod := `package bad
+import ("context"; "time")
+func stopOneInstance(ctx context.Context) {
+	c, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_ = c
+}`
+	if v, err := findCallerCtxCouplingInDetachedMethods("bad4.go", badDetachedMethod, map[string]bool{"stopOneInstance": true}); err != nil || len(v) != 1 {
+		t.Fatalf("AST scanner FAILED to catch caller ctx coupling in stopOneInstance: v=%v err=%v", v, err)
+	}
+}

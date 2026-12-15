@@ -1,12 +1,15 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"compute-pilot-plugins/internal/plugin"
 	"compute-pilot-plugins/internal/protocol"
@@ -62,5 +65,110 @@ func TestHTTPHandlerAuthAPIAndUI(t *testing.T) {
 	h.ServeHTTP(recUI, reqUI)
 	if recUI.Code != http.StatusOK || recUI.Body.String() != "<h1>Stub UI</h1>" {
 		t.Fatalf("unexpected UI response: %d %s", recUI.Code, recUI.Body.String())
+	}
+}
+
+type blockingLifecyclePlugin struct {
+	stubPlugin
+	startedCh chan string
+	releaseCh chan struct{}
+	ctxSawErr atomic.Bool
+	completed atomic.Int32
+}
+
+func (b *blockingLifecyclePlugin) runOp(name string, ctx context.Context) error {
+	select {
+	case b.startedCh <- name:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		b.ctxSawErr.Store(true)
+		return ctx.Err()
+	case <-b.releaseCh:
+		if ctx.Err() != nil {
+			b.ctxSawErr.Store(true)
+			return ctx.Err()
+		}
+		b.completed.Add(1)
+		return nil
+	}
+}
+
+func (b *blockingLifecyclePlugin) Start(ctx context.Context, _ protocol.StartRequest) (protocol.InstanceSummary, error) {
+	if err := b.runOp("start", ctx); err != nil {
+		return protocol.InstanceSummary{}, err
+	}
+	return protocol.InstanceSummary{ID: "p1", State: protocol.StateReady}, nil
+}
+
+func (b *blockingLifecyclePlugin) Stop(ctx context.Context, _, _ string) error {
+	return b.runOp("stop", ctx)
+}
+
+func (b *blockingLifecyclePlugin) Invoke(ctx context.Context, action string, _ protocol.ActionRequest) (protocol.ActionResponse, error) {
+	if err := b.runOp("invoke:"+action, ctx); err != nil {
+		return protocol.ActionResponse{}, err
+	}
+	return protocol.ActionResponse{PluginID: "stub", Action: action}, nil
+}
+
+func TestPluginHostRunnerLifecycleEndpointsSurviveClientDisconnect(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"/_plugin/start", "/_plugin/start", `{}`},
+		{"/_plugin/stop", "/_plugin/stop", `{"instance_id":"p1","reason":"test"}`},
+		{"/_plugin/invoke/build-assets", "/_plugin/invoke/build-assets", `{}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bp := &blockingLifecyclePlugin{
+				startedCh: make(chan string, 1),
+				releaseCh: make(chan struct{}),
+			}
+			h := NewHTTPHandler(bp, newEmitterHub(), "tok", nil)
+			ts := httptest.NewServer(h)
+			defer ts.Close()
+
+			reqCtx, cancelReq := context.WithCancel(context.Background())
+			req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.URL+tc.path, bytes.NewBufferString(tc.body))
+			req.Header.Set("Authorization", "Bearer tok")
+
+			done := make(chan struct{})
+			go func() {
+				resp, err := http.DefaultClient.Do(req)
+				if err == nil && resp != nil {
+					_ = resp.Body.Close()
+				}
+				close(done)
+			}()
+
+			select {
+			case <-bp.startedCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not enter plugin handler", tc.name)
+			}
+
+			// Abort client HTTP connection mid-flight!
+			cancelReq()
+			<-done
+			time.Sleep(40 * time.Millisecond)
+			if bp.ctxSawErr.Load() {
+				t.Fatalf("%s: plugin runner cancelled op context on HTTP client abort!", tc.name)
+			}
+
+			close(bp.releaseCh)
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) && bp.completed.Load() == 0 {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if bp.completed.Load() != 1 || bp.ctxSawErr.Load() {
+				t.Fatalf("%s: plugin op failed to finish cleanly after client abort", tc.name)
+			}
+		})
 	}
 }

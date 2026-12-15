@@ -256,72 +256,87 @@ func (s *AccountStore) UpsertAuthorizedUser(cred AuthorizedUserCredentials, meta
 	}
 
 	emailNorm := strings.ToLower(strings.TrimSpace(meta.Email))
-	existingIdx := -1
-	if emailNorm != "" {
-		for i := range s.accounts {
-			if strings.ToLower(strings.TrimSpace(s.accounts[i].Email)) == emailNorm {
-				existingIdx = i
-				break
-			}
-		}
-	}
-
-	updated := false
-	var targetID string
-	if existingIdx >= 0 {
-		updated = true
+	existingIdx := s.findAccountByEmailLocked(emailNorm)
+	updated := existingIdx >= 0
+	targetID := "acc-" + randomHex(4)
+	if updated {
 		targetID = s.accounts[existingIdx].ID
-	} else {
-		targetID = "acc-" + randomHex(4)
 	}
 
-	accDir := filepath.Join(s.rootDir, targetID)
-	if err := os.MkdirAll(accDir, 0o700); err != nil {
+	if err := s.writeIsolatedCredLocked(targetID, cred); err != nil {
 		return AccountMeta{}, false, err
-	}
-	credBytes, err := json.MarshalIndent(cred, "", "  ")
-	if err != nil {
-		return AccountMeta{}, false, err
-	}
-	credPath := filepath.Join(accDir, "credentials.json")
-	if err := writeFileAtomic(credPath, append(credBytes, '\n'), 0o600); err != nil {
-		return AccountMeta{}, false, fmt.Errorf("写入隔离凭证文件失败: %w", err)
 	}
 
 	if updated {
 		cur := &s.accounts[existingIdx]
-		if lbl := strings.TrimSpace(meta.Label); lbl != "" {
-			cur.Label = lbl
-		}
-		if tier := normalizeTier(meta.Tier); tier != "" {
-			cur.Tier = tier
-		}
-		if strings.TrimSpace(meta.Source) != "" {
-			cur.Source = strings.TrimSpace(meta.Source)
-		}
-		cur.LastError = ""
-		if meta.LastUsage != nil {
-			u := *meta.LastUsage
-			cur.LastUsage = &u
-		}
+		applyAccountMetaUpdate(cur, meta)
 		if err := s.saveLocked(); err != nil {
 			return AccountMeta{}, true, err
 		}
 		return copyAccountMeta(*cur), true, nil
 	}
 
-	label := strings.TrimSpace(meta.Label)
-	if label == "" {
-		if emailNorm != "" {
-			if local, _, ok := strings.Cut(emailNorm, "@"); ok && local != "" {
-				label = local
-			} else {
-				label = emailNorm
-			}
-		} else {
-			label = fmt.Sprintf("Colab 账号 #%d", len(s.accounts)+1)
+	rec := s.newAccountRecordLocked(targetID, emailNorm, meta)
+	if rec.IsDefault {
+		for i := range s.accounts {
+			s.accounts[i].IsDefault = false
 		}
 	}
+	s.accounts = append(s.accounts, rec)
+	s.normalizeDefaultsLocked()
+	if err := s.saveLocked(); err != nil {
+		return AccountMeta{}, false, err
+	}
+	return copyAccountMeta(rec), false, nil
+}
+
+func (s *AccountStore) findAccountByEmailLocked(emailNorm string) int {
+	if emailNorm == "" {
+		return -1
+	}
+	for i := range s.accounts {
+		if strings.ToLower(strings.TrimSpace(s.accounts[i].Email)) == emailNorm {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *AccountStore) writeIsolatedCredLocked(targetID string, cred AuthorizedUserCredentials) error {
+	accDir := filepath.Join(s.rootDir, targetID)
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		return err
+	}
+	credBytes, err := json.MarshalIndent(cred, "", "  ")
+	if err != nil {
+		return err
+	}
+	credPath := filepath.Join(accDir, "credentials.json")
+	if err := writeFileAtomic(credPath, append(credBytes, '\n'), 0o600); err != nil {
+		return fmt.Errorf("写入隔离凭证文件失败: %w", err)
+	}
+	return nil
+}
+
+func applyAccountMetaUpdate(cur *AccountMeta, meta AccountMeta) {
+	if lbl := strings.TrimSpace(meta.Label); lbl != "" {
+		cur.Label = lbl
+	}
+	if tier := normalizeTier(meta.Tier); tier != "" {
+		cur.Tier = tier
+	}
+	if src := strings.TrimSpace(meta.Source); src != "" {
+		cur.Source = src
+	}
+	cur.LastError = ""
+	if meta.LastUsage != nil {
+		u := *meta.LastUsage
+		cur.LastUsage = &u
+	}
+}
+
+func (s *AccountStore) newAccountRecordLocked(targetID, emailNorm string, meta AccountMeta) AccountMeta {
+	label := resolveAccountLabel(meta.Label, emailNorm, len(s.accounts)+1)
 	source := strings.TrimSpace(meta.Source)
 	if source == "" {
 		source = "oauth_web"
@@ -339,17 +354,20 @@ func (s *AccountStore) UpsertAuthorizedUser(cred AuthorizedUserCredentials, meta
 		u := *meta.LastUsage
 		rec.LastUsage = &u
 	}
-	if rec.IsDefault {
-		for i := range s.accounts {
-			s.accounts[i].IsDefault = false
+	return rec
+}
+
+func resolveAccountLabel(rawLabel, emailNorm string, nextIndex int) string {
+	if lbl := strings.TrimSpace(rawLabel); lbl != "" {
+		return lbl
+	}
+	if emailNorm != "" {
+		if local, _, ok := strings.Cut(emailNorm, "@"); ok && local != "" {
+			return local
 		}
+		return emailNorm
 	}
-	s.accounts = append(s.accounts, rec)
-	s.normalizeDefaultsLocked()
-	if err := s.saveLocked(); err != nil {
-		return AccountMeta{}, false, err
-	}
-	return copyAccountMeta(rec), false, nil
+	return fmt.Sprintf("Colab 账号 #%d", nextIndex)
 }
 
 func (s *AccountStore) UpdateMeta(id, label, tier string, setDefault bool) (AccountMeta, error) {
@@ -622,7 +640,7 @@ func (m *OAuthFlowManager) ExchangeCode(ctx context.Context, flowID, authCode st
 	if err != nil {
 		return AuthorizedUserCredentials{}, "", fmt.Errorf("连接 Google 授权服务器失败: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
 		var errResp struct {
@@ -683,7 +701,7 @@ func (m *OAuthFlowManager) fetchTokenEmail(ctx context.Context, httpCli *http.Cl
 	if err != nil {
 		return ""
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return ""
 	}
@@ -790,7 +808,7 @@ sys.stdout.write(json.dumps(out))
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 {
 			return AuthorizedUserCredentials{}, errors.New("系统默认 Colab CLI 当前未登录账号，请直接点击「添加 Colab 账号」走网页授权")
 		}
-		return AuthorizedUserCredentials{}, fmt.Errorf("只读读取系统 CLI 凭证失败: %v (%s)", err, strings.TrimSpace(stderr.String()))
+		return AuthorizedUserCredentials{}, fmt.Errorf("只读读取系统 CLI 凭证失败: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	var cred AuthorizedUserCredentials
 	if err := json.Unmarshal(stdout.Bytes(), &cred); err != nil {
@@ -840,21 +858,7 @@ func DiscoverColabPython(ctx context.Context, colabBin string) (string, error) {
 	}
 
 	// Ask `uv tool dir` if uv is available (covers custom UV_TOOL_DIR setups).
-	if uvPath, err := exec.LookPath("uv"); err == nil {
-		uCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		out, uErr := runBuffered(uCtx, nil, uvPath, "tool", "dir")
-		cancel()
-		if uErr == nil {
-			toolDir := strings.TrimSpace(out)
-			if toolDir != "" {
-				if runtime.GOOS == "windows" {
-					add(filepath.Join(toolDir, "google-colab-cli", "Scripts", "python.exe"))
-				} else {
-					add(filepath.Join(toolDir, "google-colab-cli", "bin", "python"))
-				}
-			}
-		}
-	}
+	add(discoverUVColabPython(ctx))
 
 	for _, name := range []string{"python3", "python"} {
 		if p, err := exec.LookPath(name); err == nil {
@@ -872,6 +876,27 @@ func DiscoverColabPython(ctx context.Context, colabBin string) (string, error) {
 		}
 	}
 	return "", errors.New("未检测到包含 colab_cli 的 Python 环境，请确认已安装 google-colab-cli")
+}
+
+func discoverUVColabPython(ctx context.Context) string {
+	uvPath, err := exec.LookPath("uv")
+	if err != nil {
+		return ""
+	}
+	uCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	out, uErr := runBuffered(uCtx, nil, uvPath, "tool", "dir")
+	cancel()
+	if uErr != nil {
+		return ""
+	}
+	toolDir := strings.TrimSpace(out)
+	if toolDir == "" {
+		return ""
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Join(toolDir, "google-colab-cli", "Scripts", "python.exe")
+	}
+	return filepath.Join(toolDir, "google-colab-cli", "bin", "python")
 }
 
 func randomHex(nBytes int) string {
