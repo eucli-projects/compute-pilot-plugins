@@ -115,6 +115,36 @@ func (c *Client) QueueBusy(ctx context.Context) (bool, error) {
 	return len(payload.Running) > 0 || len(payload.Pending) > 0, nil
 }
 
+// LatestHistoryPromptID queries ComfyUI's latest completed history key so the local watchdog
+// still detects fast or preview-only generations that finish between queue polls.
+func (c *Client) LatestHistoryPromptID(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/history?max_items=1", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.probeHTTP.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("comfy /history?max_items=1 returned status %d", resp.StatusCode)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", err
+	}
+	if len(payload) == 0 {
+		return "", nil
+	}
+	keys := make([]string, 0, len(payload))
+	for k := range payload {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ","), nil
+}
+
 func (c *Client) ListCheckpoints(ctx context.Context) ([]string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/object_info/CheckpointLoaderSimple", nil)
 	if err != nil {

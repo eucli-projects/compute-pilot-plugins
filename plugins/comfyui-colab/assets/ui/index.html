@@ -1108,8 +1108,16 @@
 
         <!-- 低频高级参数折叠收纳，消除首屏杂乱 -->
         <div>
-          <button type="button" class="btn btn-ghost" id="btnToggleAdv" style="padding-left:4px;">高级选项（自定义实例名 / 本地端口） ▾</button>
+          <button type="button" class="btn btn-ghost" id="btnToggleAdv" style="padding-left:4px;">高级选项（闲置自动退卡 / 实例名 / 端口） ▾</button>
           <div id="advPanel" class="adv-panel" style="margin-top:8px;">
+            <label class="field">闲置自动退卡（无单次时长硬上限，持续出图或下载中绝不自动停机）
+              <select id="selIdleMinutes">
+                <option value="0">9 分钟（默认 · 断网云端 13 分钟兜底）</option>
+                <option value="15">15 分钟（断网云端 19 分钟兜底）</option>
+                <option value="30">30 分钟（断网云端 34 分钟兜底）</option>
+                <option value="60">60 分钟（断网云端 64 分钟兜底）</option>
+              </select>
+            </label>
             <div class="form-grid-equal">
               <label class="field">实例名（留空自动分配）
                 <input id="inpInstance" placeholder="如 primary / inst-2" />
@@ -1695,7 +1703,7 @@
     const open = p.classList.toggle("open");
     document.getElementById("btnToggleAdv").textContent = open
       ? "收起高级选项 ▴"
-      : "高级选项（自定义实例名 / 本地端口） ▾";
+      : "高级选项（闲置自动退卡 / 实例名 / 端口） ▾";
   });
 
   function switchAssetSubTab(sub) {
@@ -2073,6 +2081,11 @@
     if (chk) chk.checked = enabled;
     if (wrap) wrap.classList.toggle("is-on", enabled);
     if (lbl) lbl.textContent = enabled ? "自动拉图同步：开" : "自动拉图同步：关";
+    const selIdle = document.getElementById("selIdleMinutes");
+    if (selIdle) {
+      const m = Number((overview && overview.prefs && overview.prefs.idle_timeout_minutes) || 0);
+      selIdle.value = String([0, 15, 30, 60].includes(m) ? m : 0);
+    }
   }
 
   function updateLaunchModelSummary() {
@@ -3424,6 +3437,24 @@
   document.getElementById("btnSaveBundle").addEventListener("click", saveBundle);
   document.getElementById("bundleModal").addEventListener("click", e => {
     if (e.target === document.getElementById("bundleModal")) closeBundleModal();
+  });
+
+  document.getElementById("selIdleMinutes")?.addEventListener("change", async e => {
+    const mins = parseInt(e.target.value, 10) || 0;
+    try {
+      const updated = await apiFetch(apiBase + "/prefs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idle_timeout_minutes: mins }),
+      });
+      if (overview) overview.prefs = updated;
+      renderPrefs();
+      await loadOverview("instances");
+      showToast(mins > 0 ? `已将闲置自动退卡调整为 ${mins} 分钟（无单次时长硬上限）。` : "已恢复默认 9 分钟闲置自动退卡（无单次时长硬上限）。");
+    } catch (err) {
+      renderPrefs();
+      showToast("更新闲置退卡时间失败：" + err.message, true);
+    }
   });
 
   document.getElementById("chkAutoSyncOutputs").addEventListener("change", async e => {

@@ -10,6 +10,7 @@ import urllib.request
 import uuid
 
 BOOT_CFG_PATH = "/tmp/gateway_boot.json"
+TEMP_DIR = "/content/ComfyUI/temp"
 OUTPUT_DIR = "/content/ComfyUI/output"
 HEARTBEAT_FILE = "/tmp/gateway_heartbeat"
 RESCUE_MAGIC = b"CGW1"
@@ -54,16 +55,29 @@ def comfy_is_busy() -> bool:
         return False
 
 
+def latest_comfy_prompt_id() -> str:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8188/history?max_items=1", timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and data:
+                return ",".join(sorted(str(k) for k in data))
+    except Exception:
+        pass
+    return ""
+
+
 def latest_activity_mtime() -> float:
     latest = 0.0
     if os.path.exists(HEARTBEAT_FILE):
         with contextlib.suppress(Exception):
             latest = max(latest, os.path.getmtime(HEARTBEAT_FILE))
-    if os.path.isdir(OUTPUT_DIR):
+    for scan_dir in (OUTPUT_DIR, TEMP_DIR):
+        if not os.path.isdir(scan_dir):
+            continue
         try:
-            for root, _, files in os.walk(OUTPUT_DIR):
+            for root, _, files in os.walk(scan_dir):
                 for name in files:
-                    if name.startswith("ComfyUI_temp_") or name.startswith("."):
+                    if name.startswith("."):
                         continue
                     latest = max(latest, os.path.getmtime(os.path.join(root, name)))
         except Exception:
@@ -238,12 +252,14 @@ def main() -> None:
 
     idle_limit = int(cfg.get("remote_idle_seconds", 780))
     grace_limit = int(cfg.get("remote_grace_seconds", 600))
-    hard_max = int(cfg.get("hard_max_seconds", 10800))
+    hard_max = int(cfg.get("hard_max_seconds", 0) or 0)
 
     start_time = time.time()
     last_active = start_time
+    last_prompt_sig = latest_comfy_prompt_id()
+    hard_label = f"{hard_max}s" if hard_max > 0 else "unlimited"
     log(
-        f"Started: idle={idle_limit}s grace={grace_limit}s hard_max={hard_max}s "
+        f"Started: idle={idle_limit}s grace={grace_limit}s hard_max={hard_label} "
         f"rescue_enabled={bool(cfg.get('rescue_key_b64'))} tbe={find_tbe_addr() or '(missing)'}"
     )
 
@@ -254,6 +270,11 @@ def main() -> None:
         if comfy_is_busy():
             last_active = now
 
+        cur_prompt_sig = latest_comfy_prompt_id()
+        if cur_prompt_sig and cur_prompt_sig != last_prompt_sig:
+            last_prompt_sig = cur_prompt_sig
+            last_active = now
+
         mtime = latest_activity_mtime()
         if mtime > last_active:
             last_active = mtime
@@ -261,7 +282,7 @@ def main() -> None:
         uptime = now - start_time
         idle = now - last_active
 
-        if uptime >= hard_max:
+        if hard_max > 0 and uptime >= hard_max:
             log(f"Hard max uptime reached ({int(uptime)}s >= {hard_max}s).")
             break
 

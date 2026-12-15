@@ -61,9 +61,10 @@ type runningInstance struct {
 	startErr        error
 	downloads       map[string]*ModelDownloadProgress
 	dlQueue         [][]comfyui.ModelSource
-	dlWorkerRunning bool
-	dlPollRunning   bool
-	syncMu          sync.Mutex
+	dlWorkerRunning   bool
+	dlPollRunning     bool
+	lastComfyPromptID string
+	syncMu            sync.Mutex
 	syncedKeys      map[string]struct{}
 }
 
@@ -244,7 +245,7 @@ func (p *Plugin) toInstanceSummary(inst *runningInstance) protocol.InstanceSumma
 	if !lastAct.IsZero() && st == protocol.StateReady {
 		idleSec = int64(time.Since(lastAct).Seconds())
 	}
-	idleRem := int64(p.opts.LocalIdleSeconds) - idleSec
+	idleRem := int64(p.effectiveLocalIdleSeconds()) - idleSec
 	if idleRem < 0 {
 		idleRem = 0
 	}
@@ -367,8 +368,8 @@ func (p *Plugin) richInstances() []richInstanceView {
 			StartedAt:          startedStr,
 			UptimeSeconds:      uptimeSec,
 			IdleSeconds:        idleSec,
-			LocalIdleLimitSec:  p.opts.LocalIdleSeconds,
-			RemoteIdleLimitSec: p.opts.RemoteIdleSeconds,
+			LocalIdleLimitSec:  p.effectiveLocalIdleSeconds(),
+			RemoteIdleLimitSec: p.effectiveRemoteIdleSeconds(),
 			ActiveJobs:         inst.activeJobs,
 			HourlyRate:         inst.hourlyRate,
 			EstimatedCost:      estCost,
@@ -1003,7 +1004,7 @@ func (p *Plugin) bootInstance(
 		"profile":              profName,
 		"version":              strings.TrimSpace(params.Version),
 		"skip_models":          params.SkipAssets,
-		"remote_idle_seconds":  p.opts.RemoteIdleSeconds,
+		"remote_idle_seconds":  p.effectiveRemoteIdleSeconds(),
 		"remote_grace_seconds": p.opts.RemoteGraceSeconds,
 		"hard_max_seconds":     p.opts.HardMaxSeconds,
 		"watchdog_code":        instCli.WatchdogScript(),
@@ -1484,11 +1485,20 @@ func (p *Plugin) watchdogTickAll(ctx context.Context) {
 			inst.mu.Unlock()
 		}
 		if !busy && localURL != "" {
-			if b, err := comfyui.NewClient(localURL).QueueBusy(ctx); err == nil && b {
+			client := comfyui.NewClient(localURL)
+			if b, err := client.QueueBusy(ctx); err == nil && b {
 				busy = true
 				inst.mu.Lock()
 				inst.lastActivityAt = time.Now()
 				lastAct = inst.lastActivityAt
+				inst.mu.Unlock()
+			} else if pid, hErr := client.LatestHistoryPromptID(ctx); hErr == nil && pid != "" {
+				inst.mu.Lock()
+				if inst.lastComfyPromptID != "" && pid != inst.lastComfyPromptID {
+					inst.lastActivityAt = time.Now()
+					lastAct = inst.lastActivityAt
+				}
+				inst.lastComfyPromptID = pid
 				inst.mu.Unlock()
 			}
 		}
@@ -1502,7 +1512,7 @@ func (p *Plugin) watchdogTickAll(ctx context.Context) {
 				ActiveJobs:     activeJobs,
 			},
 			watchdog.Policy{
-				IdleTimeout: time.Duration(p.opts.LocalIdleSeconds) * time.Second,
+				IdleTimeout: time.Duration(p.effectiveLocalIdleSeconds()) * time.Second,
 				HardMax:     time.Duration(p.opts.HardMaxSeconds) * time.Second,
 			},
 		)
@@ -2068,27 +2078,49 @@ func (p *Plugin) registerCatalogRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/ledger", p.handleLedger)
 }
 
+func (p *Plugin) effectiveLocalIdleSeconds() int {
+	if p.prefs != nil {
+		if m := p.prefs.IdleTimeoutMinutes(); m > 0 {
+			return m * 60
+		}
+	}
+	return p.opts.LocalIdleSeconds
+}
+
+func (p *Plugin) effectiveRemoteIdleSeconds() int {
+	localSec := p.effectiveLocalIdleSeconds()
+	if p.prefs != nil && p.prefs.IdleTimeoutMinutes() > 0 {
+		return localSec + 240
+	}
+	if p.opts.RemoteIdleSeconds > localSec {
+		return p.opts.RemoteIdleSeconds
+	}
+	return localSec + 240
+}
+
 func (p *Plugin) handlePrefs(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, p.prefs.Get())
 	case http.MethodPost:
 		var body struct {
-			AutoSyncOutputs *bool `json:"auto_sync_outputs"`
+			AutoSyncOutputs    *bool `json:"auto_sync_outputs"`
+			IdleTimeoutMinutes *int  `json:"idle_timeout_minutes"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 			return
 		}
-		if body.AutoSyncOutputs == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "auto_sync_outputs is required"})
+		if body.AutoSyncOutputs == nil && body.IdleTimeoutMinutes == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "at least one preference field is required"})
 			return
 		}
-		updated, err := p.prefs.SetAutoSyncOutputs(*body.AutoSyncOutputs)
+		updated, err := p.prefs.Update(body.AutoSyncOutputs, body.IdleTimeoutMinutes)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"message": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 			return
 		}
+		p.notifyChanged()
 		writeJSON(w, http.StatusOK, updated)
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "use GET or POST"})
