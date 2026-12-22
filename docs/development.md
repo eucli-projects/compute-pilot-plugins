@@ -45,5 +45,5 @@ eucli-run run compute-pilot-plugins ci-watch -- <id>  # 按 30 秒间隔跟踪�
 - **Verify**：主模块与 `.dev-tools` 模块的 `golangci-lint`（共享仓根 `.golangci.yml`）、Python `ruff` 与 `py_compile`、`gitleaks` 密钥扫描与自测、主模块与 `.dev-tools` 竞态单测（含治理契约与属性测试），以及无头浏览器 UI 解耦 E2E 验收。
 - **Build**：交叉构建并上传 `windows-x86_64`、`linux-x86_64`、`linux-aarch64` 三平台的 `comfyui-colab-plugin` 二进制产物。
 
-<!-- edm-dep: eucli-run.json @ 9490c9cd181a -->
-<!-- edm-dep: .github/workflows/ci.yml @ 8e96d4461061 -->
+<!-- edm-dep: eucli-run.json @ 1748f0f23b0e -->
+<!-- edm-dep: .github/workflows/ci.yml @ 1748f0f23b0e -->
