@@ -98,7 +98,10 @@ jobs:
 
       - name: Go race tests (governance, property, unit)
         shell: bash
-        run: go test -count=1 -race ./...
+        run: |
+          set -euo pipefail
+          go test -count=1 -race ./...
+          go -C .dev-tools test -count=1 -race ./...
 
       - name: Headless browser UI decoupling E2E
         shell: bash

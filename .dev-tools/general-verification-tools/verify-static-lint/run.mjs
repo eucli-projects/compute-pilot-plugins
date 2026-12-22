@@ -95,6 +95,13 @@ function main() {
     '--max-same-issues=0',
     './...',
   ])
+  runStep('golangci-lint run (.dev-tools)', golangciBin, [
+    'run',
+    '--config', path.join('..', '.golangci.yml'),
+    '--max-issues-per-linter=0',
+    '--max-same-issues=0',
+    './...',
+  ], { cwd: path.join(REPO_ROOT, '.dev-tools') })
 
   process.stdout.write('\n===== [2/3] Python 嵌入脚本广义 Lint（ruff） =====\n')
   runStep('ruff check', ruffBin, [

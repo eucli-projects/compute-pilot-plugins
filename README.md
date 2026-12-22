@@ -12,12 +12,18 @@
 | `cmd/comfyui-colab-plugin/` | 外置进程插件独立可执行体入口（遵循 Compute Pilot v1 回环 HTTP+JSON+NDJSON 协议） |
 | `catalog.json` | 由 `eucli-release` 事务化维护的静态插件发布索引，供宿主机插件商店 O(1) 直读 |
 | [插件封装与发布流程](./docs/plugin-packaging.md) | 离线封装自检、版本号规则与调用 `eucli-release` 上架指南 |
+| [开发、验证与云端 CI](./docs/development.md) | 轻量本机验证、`verify-all` 默认云端 CI 路由、`verify-all-local` 离线兜底与双平台 CI 流水线 |
+| [开发工具区（.dev-tools）](./.dev-tools/README.md) | `ci-route` 云端路由器、静态检查/密钥扫描/UI 解耦验证原子、Linux 动作调度器与发布脚本 |
 
 ## 独立开发与测试
 
 ```powershell
-# 运行全仓竞态单元测试（验证模块独立性与场景插件装配）
-go test -count=1 -race ./...
+# 轻量本机验证（静态检查 + 全仓与 .dev-tools 竞态单测）
+eucli-run run compute-pilot-plugins verify-fast
+
+# 重型全量验证（默认经 ci-route 路由到双平台云端 CI；离线兜底用 verify-all-local）
+eucli-run run compute-pilot-plugins verify-all
+eucli-run run compute-pilot-plugins verify-all-local
 
 # 本地离线打包 + 预演发布（不触碰 GitHub）
 node .dev-tools/release-plugin.mjs --id comfyui-colab --dry-run
