@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+      - 'fix/**'
+      - 'chore/**'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Setup Python and ruff
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install ruff
+        shell: bash
+        run: python -m pip install --quiet ruff
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          install-only: true
+
+      - name: Install gitleaks (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$dest"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$dest" gitleaks
+          chmod +x "$dest/gitleaks"
+          echo "$dest" >> "$GITHUB_PATH"
+          "$dest/gitleaks" version
+
+      - name: Install gitleaks (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dest = Join-Path $env:RUNNER_TEMP "gitleaks"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "gitleaks.zip"
+          Invoke-WebRequest -Uri "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+          & (Join-Path $dest "gitleaks.exe") version
+
+      - name: Static lint (Go + Python ruff + py_compile)
+        shell: bash
+        run: node .dev-tools/general-verification-tools/verify-static-lint/run.mjs
+
+      - name: Secret scan and self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node .dev-tools/general-verification-tools/verify-secret-scan/run.mjs
+          node --test ".dev-tools/general-verification-tools/verify-secret-scan/**/*.test.mjs"
+
+      - name: Go race tests (governance, property, unit)
+        shell: bash
+        run: go test -count=1 -race ./...
+
+      - name: Headless browser UI decoupling E2E
+        shell: bash
+        run: node .dev-tools/general-verification-tools/verify-ui-decoupling/run.mjs
+
+  build-plugin:
+    name: Build (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            goos: windows
+            goarch: amd64
+            bin_name: comfyui-colab-plugin.exe
+          - platform: linux-x86_64
+            goos: linux
+            goarch: amd64
+            bin_name: comfyui-colab-plugin
+          - platform: linux-aarch64
+            goos: linux
+            goarch: arm64
+            bin_name: comfyui-colab-plugin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build comfyui-colab-plugin (${{ matrix.platform }})
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p dist/${{ matrix.platform }}
+          go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.platform }}/${{ matrix.bin_name }}" ./cmd/comfyui-colab-plugin
+          ls -lh "dist/${{ matrix.platform }}/${{ matrix.bin_name }}"
+
+      - name: Upload plugin binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: comfyui-colab-plugin-${{ matrix.platform }}
+          path: dist/${{ matrix.platform }}/${{ matrix.bin_name }}
+          if-no-files-found: error
+          retention-days: 14

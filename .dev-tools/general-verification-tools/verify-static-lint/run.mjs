@@ -76,7 +76,15 @@ function main() {
   const ruffBin = resolveBin('ruff', 'RUFF_BIN', [
     'E:\\dev\\tools\\uv\\bin\\ruff.exe',
   ])
-  const pythonBin = resolveBin('python', 'PYTHON_BIN', IS_WINDOWS ? [] : ['/usr/bin/python3'])
+  const pythonBin = IS_WINDOWS
+    ? resolveBin('python', 'PYTHON_BIN', [])
+    : (() => {
+        try {
+          return resolveBin('python3', 'PYTHON_BIN', ['/usr/bin/python3'])
+        } catch {
+          return resolveBin('python', 'PYTHON_BIN', [])
+        }
+      })()
 
   process.stdout.write('\n===== [1/3] Go 广义静态检查（golangci-lint v2） =====\n')
   runStep('golangci-lint config verify', golangciBin, ['config', 'verify', '--config', '.golangci.yml'])
