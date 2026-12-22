@@ -29,12 +29,13 @@ run_action() {
       ;;
     verify-unit)
       run_action atom-test-go-race
+      run_action atom-test-devtools
       ;;
     verify-fast)
       run_action verify-static
       run_action verify-unit
       ;;
-    verify-all)
+    verify-all-local)
       run_action verify-static
       run_action verify-unit
       run_action atom-ui-decoupling
