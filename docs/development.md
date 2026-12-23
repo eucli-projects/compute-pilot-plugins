@@ -46,4 +46,4 @@ eucli-run run compute-pilot-plugins ci-watch -- <id>  # 按 30 秒间隔跟踪�
 - **Build**：交叉构建并上传 `windows-x86_64`、`linux-x86_64`、`linux-aarch64` 三平台的 `comfyui-colab-plugin` 二进制产物。
 
 <!-- edm-dep: eucli-run.json @ 1748f0f23b0e -->
-<!-- edm-dep: .github/workflows/ci.yml @ 1748f0f23b0e -->
+<!-- edm-dep: .github/workflows/ci.yml @ e0fa8d0b838b -->
