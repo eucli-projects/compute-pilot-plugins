@@ -394,7 +394,7 @@ async function waitForCondition(label, fn, timeoutMs = 10000, intervalMs = 120) 
 }
 
 async function launchBrowser(browserBin, userDataDir) {
-  const proc = spawn(browserBin, [
+  const launchArgs = [
     '--headless=new',
     '--disable-gpu',
     '--disable-extensions',
@@ -404,40 +404,59 @@ async function launchBrowser(browserBin, userDataDir) {
     '--window-size=1280,820',
     '--remote-debugging-port=0',
     `--user-data-dir=${userDataDir}`,
-    'about:blank',
-  ], {
+  ]
+  if (process.platform === 'linux') {
+    launchArgs.push('--no-sandbox', '--disable-dev-shm-usage')
+  }
+  launchArgs.push('about:blank')
+
+  const proc = spawn(browserBin, launchArgs, {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   })
 
+  const killChild = () => {
+    if (proc.exitCode === null) {
+      try { proc.kill('SIGKILL') } catch {}
+    }
+  }
+
   let debugPort = 0
   let stderrBuf = ''
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`浏览器启动超时，stderr=${stderrBuf}`)), 15000)
-    proc.stderr.setEncoding('utf8')
-    proc.stderr.on('data', chunk => {
-      stderrBuf += chunk
-      const m = stderrBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//)
-      if (m) {
-        debugPort = Number(m[1])
-        clearTimeout(timer)
-        resolve()
-      }
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        killChild()
+        reject(new Error(`浏览器启动超时，stderr=${stderrBuf}`))
+      }, 30000)
+      proc.stderr.setEncoding('utf8')
+      proc.stderr.on('data', chunk => {
+        stderrBuf += chunk
+        const m = stderrBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//)
+        if (m) {
+          debugPort = Number(m[1])
+          clearTimeout(timer)
+          resolve()
+        }
+      })
+      proc.on('error', err => { clearTimeout(timer); killChild(); reject(err) })
+      proc.on('exit', code => {
+        if (!debugPort) {
+          clearTimeout(timer)
+          reject(new Error(`浏览器提前退出（code=${code}）：${stderrBuf}`))
+        }
+      })
     })
-    proc.on('error', err => { clearTimeout(timer); reject(err) })
-    proc.on('exit', code => {
-      if (!debugPort) {
-        clearTimeout(timer)
-        reject(new Error(`浏览器提前退出（code=${code}）：${stderrBuf}`))
-      }
-    })
-  })
 
-  const targetsResp = await fetch(`http://127.0.0.1:${debugPort}/json/list`)
-  const targets = await targetsResp.json()
-  const pageTarget = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
-  if (!pageTarget) throw new Error('未发现浏览器页面 CDP 目标')
-  return { proc, wsUrl: pageTarget.webSocketDebuggerUrl }
+    const targetsResp = await fetch(`http://127.0.0.1:${debugPort}/json/list`)
+    const targets = await targetsResp.json()
+    const pageTarget = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
+    if (!pageTarget) throw new Error('未发现浏览器页面 CDP 目标')
+    return { proc, wsUrl: pageTarget.webSocketDebuggerUrl }
+  } catch (err) {
+    killChild()
+    throw err
+  }
 }
 
 async function main() {
@@ -630,6 +649,9 @@ async function main() {
       })
       try { browserProc.kill() } catch {}
       await exited
+      if (browserProc.exitCode === null) {
+        try { browserProc.kill('SIGKILL') } catch {}
+      }
     }
     for (const sock of harness.wsClients) sock.destroy()
     await new Promise(resolve => harness.server.close(() => resolve()))
