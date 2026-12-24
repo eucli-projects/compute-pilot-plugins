@@ -4,13 +4,13 @@
     {
       "assets": [
         {
-          "downloadUrl": "https://github.com/noelle-silva/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/comfyui-colab-v0.9.2-windows-x86_64.zip",
+          "downloadUrl": "https://github.com/eucli-projects/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/comfyui-colab-v0.9.2-windows-x86_64.zip",
           "name": "comfyui-colab-v0.9.2-windows-x86_64.zip",
           "sha256": "4a80a9436fdba896ade054912df7a01e14f62556b060b9c002b5ecaf0a02f6de",
           "sizeBytes": 3734453
         },
         {
-          "downloadUrl": "https://github.com/noelle-silva/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/SHA256SUMS.txt",
+          "downloadUrl": "https://github.com/eucli-projects/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/SHA256SUMS.txt",
           "name": "SHA256SUMS.txt",
           "sha256": "3f297024b13bf5ee1ef10ab69f57c2a90184e0e87f365ac233300c145cde4b70",
           "sizeBytes": 106
@@ -25,11 +25,11 @@
           "fileName": "comfyui-colab-v0.9.2-windows-x86_64.zip",
           "sha256": "4a80a9436fdba896ade054912df7a01e14f62556b060b9c002b5ecaf0a02f6de",
           "sizeBytes": 3734453,
-          "url": "https://github.com/noelle-silva/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/comfyui-colab-v0.9.2-windows-x86_64.zip"
+          "url": "https://github.com/eucli-projects/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/comfyui-colab-v0.9.2-windows-x86_64.zip"
         }
       },
       "protocolVersion": 1,
-      "releaseUrl": "https://github.com/noelle-silva/colab-comfyui-cp-plugin/releases/tag/comfyui-colab-v0.9.2",
+      "releaseUrl": "https://github.com/eucli-projects/colab-comfyui-cp-plugin/releases/tag/comfyui-colab-v0.9.2",
       "tag": "comfyui-colab-v0.9.2",
       "tags": [
         "Colab 多账号",
@@ -45,13 +45,13 @@
         {
           "assets": [
             {
-              "downloadUrl": "https://github.com/noelle-silva/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/comfyui-colab-v0.9.2-windows-x86_64.zip",
+              "downloadUrl": "https://github.com/eucli-projects/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/comfyui-colab-v0.9.2-windows-x86_64.zip",
               "name": "comfyui-colab-v0.9.2-windows-x86_64.zip",
               "sha256": "4a80a9436fdba896ade054912df7a01e14f62556b060b9c002b5ecaf0a02f6de",
               "sizeBytes": 3734453
             },
             {
-              "downloadUrl": "https://github.com/noelle-silva/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/SHA256SUMS.txt",
+              "downloadUrl": "https://github.com/eucli-projects/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/SHA256SUMS.txt",
               "name": "SHA256SUMS.txt",
               "sha256": "3f297024b13bf5ee1ef10ab69f57c2a90184e0e87f365ac233300c145cde4b70",
               "sizeBytes": 106
@@ -66,11 +66,11 @@
               "fileName": "comfyui-colab-v0.9.2-windows-x86_64.zip",
               "sha256": "4a80a9436fdba896ade054912df7a01e14f62556b060b9c002b5ecaf0a02f6de",
               "sizeBytes": 3734453,
-              "url": "https://github.com/noelle-silva/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/comfyui-colab-v0.9.2-windows-x86_64.zip"
+              "url": "https://github.com/eucli-projects/colab-comfyui-cp-plugin/releases/download/comfyui-colab-v0.9.2/comfyui-colab-v0.9.2-windows-x86_64.zip"
             }
           },
           "protocolVersion": 1,
-          "releaseUrl": "https://github.com/noelle-silva/colab-comfyui-cp-plugin/releases/tag/comfyui-colab-v0.9.2",
+          "releaseUrl": "https://github.com/eucli-projects/colab-comfyui-cp-plugin/releases/tag/comfyui-colab-v0.9.2",
           "tag": "comfyui-colab-v0.9.2",
           "tags": [
             "Colab 多账号",
